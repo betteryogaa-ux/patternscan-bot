@@ -397,6 +397,32 @@ def send_signal(pair, tf, parsed, score, sess):
     tg_send(msg)
     print(f"Signal sent: {dec} {pair} Score:{score}")
 
+# ── RULE-BASED DECISION (free, used when no Claude key or Claude fails) ───────
+def rule_decision(pair, candles, score, htf_bias, agents, adx):
+    tech, sent, risk, final = agents
+    lp = candles[-1]["c"]; d = dp(pair)
+    if final > 0.1 and htf_bias == "bullish":
+        direction = "BUY"
+    elif final < -0.1 and htf_bias == "bearish":
+        direction = "SELL"
+    else:
+        return {"decision": "WAIT"}
+    atr = calc_atr(candles)
+    if atr <= 0:
+        return {"decision": "WAIT"}
+    sl_dist = atr * 1.5
+    sg = 1 if direction == "BUY" else -1
+    return {
+        "decision": direction,
+        "entry": round(lp, d),
+        "stopLoss": round(lp - sg * sl_dist, d),
+        "takeProfit1": round(lp + sg * sl_dist * 2, d),
+        "takeProfit2": round(lp + sg * sl_dist * 3, d),
+        "takeProfit3": round(lp + sg * sl_dist * 4.5, d),
+        "riskReward": "2.0:1",
+        "reasoning": f"Scor {score}/100, agenti {final:+.2f}, HTF {htf_bias}, ADX {adx}"
+    }
+
 # ── MAIN LOOP ─────────────────────────────────────────────────────────────────
 def analyze_pair(pair):
     # Primary TF candles
@@ -426,10 +452,13 @@ def analyze_pair(pair):
     agents=run_agents(candles,div_bull,div_bear,htf_bias,pair)
 
     # Claude AI decision
-    parsed=claude_decision(pair,"15M",candles,score,htf_bias,agents,adx,rsi,bb,zone,liq,bos,div_bull,div_bear)
-    if not parsed: return
-    if parsed.get("decision")=="WAIT": 
-        print(f"{pair}: Claude says WAIT")
+    parsed=None
+    if ANTHROPIC_KEY:
+        parsed=claude_decision(pair,"15M",candles,score,htf_bias,agents,adx,rsi,bb,zone,liq,bos,div_bull,div_bear)
+    if not parsed:
+        parsed=rule_decision(pair,candles,score,htf_bias,agents,adx)
+    if parsed.get("decision")=="WAIT":
+        print(f"{pair}: WAIT")
         return
 
     # Avoid duplicate within 1 hour
@@ -443,8 +472,8 @@ def analyze_pair(pair):
     save_state(last_signals)
 
 def main():
-    if not (ANTHROPIC_KEY and TG_TOKEN and TG_CHAT and TD_KEY):
-        print("Missing secrets: set ANTHROPIC_KEY, TG_TOKEN, TG_CHAT, TD_KEY")
+    if not (TG_TOKEN and TG_CHAT and TD_KEY):
+        print("Missing secrets: set TG_TOKEN, TG_CHAT, TD_KEY")
         return
     # Manual run from the Actions tab sends a test message, scheduled runs do not
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
