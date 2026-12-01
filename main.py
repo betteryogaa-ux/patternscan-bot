@@ -21,6 +21,7 @@ PAIRS = [
 ]
 MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "3"))
 JOURNAL_PATH = Path(os.getenv("JOURNAL_PATH", "trade_journal.json"))
+PARAMS_PATH = Path(os.getenv("PARAMS_PATH", "learned_params.json"))
 REQUEST_DELAY = float(os.getenv("TD_REQUEST_DELAY", "8.5"))
 
 TD_BASE_URL = "https://api.twelvedata.com/time_series"
@@ -41,6 +42,15 @@ TF_TO_TD = {
     "4H": "4h",
 }
 
+DEFAULT_LEARNED_PARAMS = {
+    "min_score": 65,
+    "require_flush_or_base": True,
+    "closed_trades_evaluated": 0,
+    "win_rate": 0.0,
+    "avg_rr": 0.0,
+    "last_updated": None,
+}
+
 _recent_request_times = []
 
 
@@ -51,6 +61,36 @@ def normalize_entry_tf(raw_tf):
     if cleaned in ("5m", "5min"):
         return "5m"
     return "5m"
+
+
+def load_journal():
+    if not JOURNAL_PATH.exists():
+        return []
+    try:
+        data = json.loads(JOURNAL_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_journal(history):
+    JOURNAL_PATH.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_learned_params():
+    params = dict(DEFAULT_LEARNED_PARAMS)
+    if PARAMS_PATH.exists():
+        try:
+            saved = json.loads(PARAMS_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                params.update(saved)
+        except Exception:
+            pass
+    return params
+
+
+def save_learned_params(params):
+    PARAMS_PATH.write_text(json.dumps(params, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def send_telegram(text):
@@ -259,7 +299,7 @@ def detect_structure(candles):
     }
 
 
-def evaluate_evc(c_1h, c_15m, c_entry, entry_tf):
+def evaluate_evc(c_1h, c_15m, c_entry, entry_tf, learned_params):
     ctx_1h = detect_structure(c_1h)
     val_15m = detect_structure(c_15m)
     ent_tf = detect_structure(c_entry)
@@ -300,6 +340,29 @@ def evaluate_evc(c_1h, c_15m, c_entry, entry_tf):
         return None
 
     side = "BUY" if bull_ok else "SELL"
+    has_flush = ent_tf["flush_bull"] if side == "BUY" else ent_tf["flush_bear"]
+    has_zone = near_demand_15m if side == "BUY" else near_supply_15m
+
+    score = 50
+    if ctx_1h["event"] != "NONE":
+        score += 10
+    if val_15m["bias"] == ("BULLISH" if side == "BUY" else "BEARISH"):
+        score += 10
+    if has_zone:
+        score += 10
+    if has_flush:
+        score += 10
+    if ent_tf["has_base"]:
+        score += 5
+    if ent_tf["event"] != "NONE":
+        score += 5
+
+    min_score = int(learned_params.get("min_score", 65))
+    if score < min_score:
+        return None
+    if learned_params.get("require_flush_or_base", True) and not (has_flush or ent_tf["has_base"]):
+        return None
+
     swing_low_ref = ent_tf["swing_lows"][-1][1] if ent_tf["swing_lows"] else entry_price - 1.5 * cur_atr
     swing_high_ref = ent_tf["swing_highs"][-1][1] if ent_tf["swing_highs"] else entry_price + 1.5 * cur_atr
 
@@ -324,10 +387,129 @@ def evaluate_evc(c_1h, c_15m, c_entry, entry_tf):
         "tp1": tp1,
         "tp2": tp2,
         "tp3": tp3,
+        "score": score,
         "ctx_1h": ctx_1h,
         "val_15m": val_15m,
         "ent_tf": ent_tf,
     }
+
+
+def evaluate_open_journal_trades(history, candles_by_symbol):
+    changed = False
+    now_dt = datetime.now(timezone.utc)
+
+    for rec in history:
+        if rec.get("outcome") != "OPEN":
+            continue
+        symbol = rec.get("symbol", "")
+        candles = candles_by_symbol.get(symbol)
+        if not candles:
+            continue
+
+        ts_str = rec.get("timestamp", "")
+        try:
+            opened_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        except Exception:
+            opened_dt = now_dt
+
+        side = rec.get("side")
+        sl = float(rec.get("sl", 0))
+        tp1 = float(rec.get("tp1", 0))
+        tp2 = float(rec.get("tp2", tp1))
+        tp3 = float(rec.get("tp3", tp2))
+
+        relevant_candles = [
+            c for c in candles
+            if c["datetime"].replace(" ", "T") >= opened_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        ]
+        if not relevant_candles:
+            relevant_candles = candles[-3:]
+
+        for c in relevant_candles:
+            hi, lo = c["high"], c["low"]
+            if side == "BUY":
+                if lo <= sl:
+                    rec["outcome"] = "LOSS"
+                    rec["rr"] = -1.0
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+                if hi >= tp3:
+                    rec["outcome"] = "WIN"
+                    rec["rr"] = 3.5
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+                if hi >= tp2:
+                    rec["outcome"] = "WIN"
+                    rec["rr"] = 2.5
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+                if hi >= tp1:
+                    rec["outcome"] = "WIN"
+                    rec["rr"] = 1.5
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+            elif side == "SELL":
+                if hi >= sl:
+                    rec["outcome"] = "LOSS"
+                    rec["rr"] = -1.0
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+                if lo <= tp3:
+                    rec["outcome"] = "WIN"
+                    rec["rr"] = 3.5
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+                if lo <= tp2:
+                    rec["outcome"] = "WIN"
+                    rec["rr"] = 2.5
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+                if lo <= tp1:
+                    rec["outcome"] = "WIN"
+                    rec["rr"] = 1.5
+                    rec["closed_at"] = now_dt.isoformat()
+                    changed = True
+                    break
+
+        if rec.get("outcome") == "OPEN" and (now_dt - opened_dt).total_seconds() >= 24 * 3600:
+            rec["outcome"] = "EXPIRED"
+            rec["rr"] = 0.0
+            rec["closed_at"] = now_dt.isoformat()
+            changed = True
+
+    return changed
+
+
+def update_learned_params(history, params):
+    closed = [r for r in history if r.get("outcome") in ("WIN", "LOSS")]
+    total_closed = len(closed)
+    wins = sum(1 for r in closed if r.get("outcome") == "WIN")
+    win_rate = round((wins / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
+    total_rr = round(sum(float(r.get("rr", 0.0)) for r in closed), 2)
+    avg_rr = round(total_rr / total_closed, 2) if total_closed > 0 else 0.0
+
+    params["closed_trades_evaluated"] = total_closed
+    params["win_rate"] = win_rate
+    params["avg_rr"] = avg_rr
+    params["total_rr"] = total_rr
+    params["last_updated"] = datetime.now(timezone.utc).isoformat()
+
+    if total_closed >= 10:
+        cur_min = int(params.get("min_score", 65))
+        if win_rate < 45.0 or avg_rr < 0.2:
+            params["min_score"] = min(85, cur_min + 5)
+            params["require_flush_or_base"] = True
+        elif win_rate >= 60.0 and avg_rr >= 0.8:
+            params["min_score"] = max(60, cur_min - 5)
+
+    return params
 
 
 def to_oanda_instrument(symbol):
@@ -396,28 +578,26 @@ def place_oanda_demo_order(symbol, signal):
     return f"Ordin demo NEPLASAT ({resp.status_code}): {resp.text}"
 
 
-def append_journal(entry):
-    history = []
-    if JOURNAL_PATH.exists():
-        try:
-            history = json.loads(JOURNAL_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            history = []
-    history.append(entry)
-    JOURNAL_PATH.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
 def main():
     entry_tf = normalize_entry_tf(RAW_ENTRY_TF)
-    print(f"Pornire scanner EVC (1h -> 15m -> {entry_tf} Entry) | TRADING_ENABLED={TRADING_ENABLED}")
+    history = load_journal()
+    learned_params = load_learned_params()
+    candles_15m_cache = {}
+    journal_dirty = False
+
+    print(
+        f"Pornire scanner EVC (1h -> 15m -> {entry_tf} Entry) | "
+        f"TRADING_ENABLED={TRADING_ENABLED} | min_score={learned_params['min_score']}"
+    )
 
     for symbol in PAIRS:
         try:
             c_1h = fetch_candles(symbol, "1h", outputsize=70)
             c_15m = fetch_candles(symbol, "15m", outputsize=70)
             c_ent = fetch_candles(symbol, entry_tf, outputsize=70)
+            candles_15m_cache[symbol] = c_15m
 
-            sig = evaluate_evc(c_1h, c_15m, c_ent, entry_tf)
+            sig = evaluate_evc(c_1h, c_15m, c_ent, entry_tf, learned_params)
             if not sig:
                 print(f"{symbol}: WAIT (fără aliniere completă EVC pe 1h/15m/{entry_tf})")
                 continue
@@ -435,6 +615,7 @@ def main():
                 "tp1": sig["tp1"],
                 "tp2": sig["tp2"],
                 "tp3": sig["tp3"],
+                "score": sig["score"],
                 "context_1h_bias": sig["ctx_1h"]["bias"],
                 "context_1h_event": sig["ctx_1h"]["event"],
                 "validation_15m_bias": sig["val_15m"]["bias"],
@@ -443,12 +624,15 @@ def main():
                 "base_stage1": sig["ent_tf"]["has_base"],
                 "order_status": order_status,
                 "outcome": "OPEN",
+                "rr": 0.0,
                 "note": "",
             }
-            append_journal(record)
+            history.append(record)
+            journal_dirty = True
 
+            updated_stats = update_learned_params(history, dict(learned_params))
             msg = (
-                f"<b>{symbol}</b> — <b>{sig['side']}</b> (EVC | Entry {entry_tf})\n"
+                f"<b>{symbol}</b> — <b>{sig['side']}</b> (EVC Scor {sig['score']}/{learned_params['min_score']} | Entry {entry_tf})\n"
                 f"1H Context: <code>{sig['ctx_1h']['bias']}</code> ({sig['ctx_1h']['event']})\n"
                 f"15M Validation: <code>{sig['val_15m']['bias']}</code>\n"
                 f"Entry: <code>{format_price(symbol, sig['entry'])}</code>\n"
@@ -456,13 +640,28 @@ def main():
                 f"TP1: <code>{format_price(symbol, sig['tp1'])}</code> | "
                 f"TP2: <code>{format_price(symbol, sig['tp2'])}</code> | "
                 f"TP3: <code>{format_price(symbol, sig['tp3'])}</code>\n"
+                f"Jurnal EVC: WinRate <code>{updated_stats['win_rate']}%</code> | Total <code>{updated_stats['total_rr']:+.1f}R</code>\n"
                 f"Demo: <i>{order_status}</i>"
             )
             send_telegram(msg)
-            print(f"{symbol}: {sig['side']} emis -> {order_status}")
+            print(f"{symbol}: {sig['side']} emis (scor {sig['score']}) -> {order_status}")
 
         except Exception as exc:
             print(f"Eroare pe {symbol}: {exc}")
+
+    if evaluate_open_journal_trades(history, candles_15m_cache):
+        journal_dirty = True
+
+    learned_params = update_learned_params(history, learned_params)
+    save_learned_params(learned_params)
+    if journal_dirty or not JOURNAL_PATH.exists():
+        save_journal(history)
+
+    print(
+        f"Statistici jurnal: {learned_params['closed_trades_evaluated']} închise | "
+        f"WinRate={learned_params['win_rate']}% | Total={learned_params.get('total_rr', 0.0):+.1f}R | "
+        f"min_score={learned_params['min_score']}"
+    )
 
 
 if __name__ == "__main__":
