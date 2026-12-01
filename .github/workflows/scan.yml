@@ -4,8 +4,10 @@ on:
   schedule:
     - cron: '*/30 7-21 * * 1-5'
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   scan:
     runs-on: ubuntu-latest
@@ -14,21 +16,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Restore state
-        uses: actions/cache@v4
-        with:
-          path: state.json
-          key: state-${{ github.run_id }}
-          restore-keys: state-
       - run: pip install requests
       - run: python main.py
         timeout-minutes: 10
         env:
-          ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_KEY }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           TD_KEY: ${{ secrets.TD_KEY }}
-- name: Commit updated journal and learned params
+          TRADING_ENABLED: ${{ vars.TRADING_ENABLED }}
+          ENTRY_TF: ${{ vars.ENTRY_TF }}
+          SCAN_PAIRS: ${{ vars.SCAN_PAIRS }}
+      - name: Commit updated journal and learned params
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
