@@ -1,499 +1,427 @@
-import os
-import requests
-import time
-import math
 import json
+import os
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+import requests
 
-# ── CONFIG ────────────────────────────────────────────────────────────────────
-ANTHROPIC_KEY = os.environ.get("ANTHROPIC_KEY", "")
-TG_TOKEN      = os.environ.get("TG_TOKEN", "")
-TG_CHAT       = os.environ.get("TG_CHAT", "")
-TD_KEY        = os.environ.get("TD_KEY", "")
+TD_API_KEY = os.getenv("TD_KEY", "").strip()
+TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
+TG_CHAT = os.getenv("TG_CHAT", "").strip()
 
-PAIRS = ["XAU/USD","EUR/USD","GBP/USD","USD/JPY","AUD/USD","USD/CAD","GBP/JPY"]
-TF_MAP = {"15M": "15min", "1H": "1h", "4H": "4h"}
-SCORE_THRESHOLD = 70
-CHECK_INTERVAL  = 900  # 15 minutes
+OANDA_TOKEN = os.getenv("OANDA_TOKEN", "").strip()
+OANDA_ACCOUNT = os.getenv("OANDA_ACCOUNT", "").strip()
+TRADING_ENABLED = os.getenv("TRADING_ENABLED", "false").strip().lower() == "true"
 
-STATE_FILE = "state.json"
-def load_state():
+ENTRY_TF = os.getenv("ENTRY_TF", "5m").strip()  # "1m" sau "5m"
+PAIRS = [
+    p.strip().upper()
+    for p in os.getenv("SCAN_PAIRS", "EUR/USD,GBP/USD,USD/JPY,XAU/USD").split(",")
+    if p.strip()
+]
+MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "3"))
+JOURNAL_PATH = Path(os.getenv("JOURNAL_PATH", "trade_journal.json"))
+
+TD_BASE_URL = "https://api.twelvedata.com/time_series"
+OANDA_PRACTICE_URL = "https://api-fxpractice.oanda.com"
+
+
+def send_telegram(text: str) -> None:
+    if not TG_TOKEN or not TG_CHAT:
+        print("Telegram neconfigurat (lipsesc TG_TOKEN sau TG_CHAT).")
+        return
     try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except Exception:
-        return {}
-def save_state(s):
-    try:
-        with open(STATE_FILE, "w") as f:
-            json.dump(s, f)
-    except Exception as e:
-        print(f"State save error: {e}")
-last_signals = load_state()
-
-# ── HELPERS ───────────────────────────────────────────────────────────────────
-def dp(pair): return 2 if pair == "XAU/USD" else 3 if "JPY" in pair else 5
-def pm(pair): return 10 if pair == "XAU/USD" else 100 if "JPY" in pair else 10000
-
-def tg_send(text):
-    try:
-        requests.post(
+        resp = requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
             json={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML"},
-            timeout=10
+            timeout=15,
         )
-    except Exception as e:
-        print(f"TG error: {e}")
+        if resp.status_code != 200:
+            print(f"Eroare Telegram ({resp.status_code}): {resp.text}")
+    except Exception as exc:
+        print(f"Excepție Telegram: {exc}")
 
-def is_market_open():
-    now = datetime.now(timezone.utc)
-    day, hour = now.weekday(), now.hour
-    # Weekend
-    if day == 5: return False
-    if day == 6 and hour < 22: return False
-    if day == 4 and hour >= 22: return False
-    # Night hours - no scanning 22:00-07:00 UTC (Asia session - weak signals)
-    if hour >= 22 or hour < 7: return False
-    return True
 
-def get_session():
-    h = datetime.now(timezone.utc).hour
-    if 7 <= h < 15: return "LONDON"
-    if 12 <= h < 20: return "NEW_YORK"
-    if h >= 22 or h < 7: return "ASIA"
-    return "OFF_HOURS"
-
-def is_good_session(pair):
-    sess = get_session()
-    good = {
-        "LONDON":   ["EUR/USD","GBP/USD","EUR/GBP","XAU/USD"],
-        "NEW_YORK": ["USD/JPY","USD/CAD","GBP/JPY","EUR/USD","GBP/USD","XAU/USD"],
-        "ASIA":     ["AUD/USD","USD/JPY","GBP/JPY"]
+def fetch_candles(symbol: str, interval: str, outputsize: int = 80) -> List[Dict[str, float]]:
+    if not TD_API_KEY:
+        raise RuntimeError("Lipsește TD_KEY din environment/secrets.")
+    params = {
+        "symbol": symbol,
+        "interval": interval,
+        "outputsize": outputsize,
+        "apikey": TD_API_KEY,
+        "format": "JSON",
     }
-    return pair in good.get(sess, [])
+    resp = requests.get(TD_BASE_URL, params=params, timeout=20)
+    data = resp.json()
+    if "values" not in data:
+        msg = data.get("message", str(data))
+        raise RuntimeError(f"Twelve Data {symbol} [{interval}]: {msg}")
 
-# ── FETCH CANDLES ─────────────────────────────────────────────────────────────
-def fetch_candles(pair, interval="15min", count=100):
-    try:
-        r = requests.get("https://api.twelvedata.com/time_series", params={
-            "symbol": pair, "interval": interval,
-            "outputsize": count, "apikey": TD_KEY
-        }, timeout=15)
-        data = r.json()
-        if data.get("status") == "error":
-            print(f"TD error {pair}: {data.get('message')}")
-            return []
-        return [{"o":float(v["open"]),"h":float(v["high"]),"l":float(v["low"]),"c":float(v["close"])}
-                for v in reversed(data.get("values", []))]
-    except Exception as e:
-        print(f"Fetch error {pair}: {e}")
-        return []
+    candles: List[Dict[str, float]] = []
+    for row in reversed(data["values"]):
+        candles.append(
+            {
+                "datetime": row["datetime"],
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+            }
+        )
+    return candles
 
-# ── INDICATORS ────────────────────────────────────────────────────────────────
-def ema(data, period):
-    out = [data[0]]
-    k = 2 / (period + 1)
-    for i in range(1, len(data)):
-        out.append(data[i] * k + out[-1] * (1 - k))
+
+def ema(values: List[float], period: int) -> List[Optional[float]]:
+    if len(values) < period:
+        return [None] * len(values)
+    k = 2.0 / (period + 1)
+    out: List[Optional[float]] = [None] * (period - 1)
+    sma = sum(values[:period]) / period
+    out.append(sma)
+    prev = sma
+    for val in values[period:]:
+        prev = val * k + prev * (1.0 - k)
+        out.append(prev)
     return out
 
-def calc_rsi(candles, period=14):
-    closes = [c["c"] for c in candles]
-    if len(closes) < period + 1: return 50
-    gains = losses = 0
-    for i in range(1, period + 1):
-        d = closes[i] - closes[i-1]
-        if d >= 0: gains += d
-        else: losses -= d
-    ag, al = gains/period, losses/period
-    for i in range(period + 1, len(closes)):
-        d = closes[i] - closes[i-1]
-        ag = ((ag*(period-1)) + (d if d > 0 else 0)) / period
-        al = ((al*(period-1)) + (-d if d < 0 else 0)) / period
-    return round(100 if al == 0 else 100 - (100/(1+ag/al)), 1)
 
-def calc_macd(candles):
-    closes = [c["c"] for c in candles]
-    if len(closes) < 26: return 0, 0
-    ef = ema(closes, 12); es = ema(closes, 26)
-    macd_line = [ef[i]-es[i] for i in range(len(closes))]
-    sl = ema(macd_line, 9)
-    hist = [macd_line[i]-sl[i] for i in range(len(macd_line))]
-    return round(hist[-1], 6), round(hist[-1]-hist[-2] if len(hist)>=2 else 0, 6)
-
-def calc_adx(candles, period=14):
-    if len(candles) < period*2+2: return 0
-    tr_l, pdm_l, ndm_l = [], [], []
+def atr(candles: List[Dict[str, float]], period: int = 14) -> float:
+    if len(candles) < 2:
+        return 0.0005
+    trs: List[float] = []
     for i in range(1, len(candles)):
-        hl = candles[i]["h"]-candles[i]["l"]
-        hc = abs(candles[i]["h"]-candles[i-1]["c"])
-        lc = abs(candles[i]["l"]-candles[i-1]["c"])
-        tr_l.append(max(hl,hc,lc))
-        up = candles[i]["h"]-candles[i-1]["h"]
-        dn = candles[i-1]["l"]-candles[i]["l"]
-        pdm_l.append(up if up>dn and up>0 else 0)
-        ndm_l.append(dn if dn>up and dn>0 else 0)
-    def wilder(arr, p):
-        out = [sum(arr[:p])]
-        for i in range(p, len(arr)): out.append(out[-1]-out[-1]/p+arr[i])
-        return out
-    atr=wilder(tr_l,period); pdm=wilder(pdm_l,period); ndm=wilder(ndm_l,period)
-    pdi=[(pdm[i]/atr[i])*100 if atr[i]>0 else 0 for i in range(len(atr))]
-    ndi=[(ndm[i]/atr[i])*100 if atr[i]>0 else 0 for i in range(len(atr))]
-    dx=[abs(pdi[i]-ndi[i])/(pdi[i]+ndi[i])*100 if (pdi[i]+ndi[i])>0 else 0 for i in range(len(pdi))]
-    adx=wilder(dx,period)
-    return round(min(adx[-1]/period,100),1)
+        h = candles[i]["high"]
+        l = candles[i]["low"]
+        pc = candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    window = trs[-period:] if len(trs) >= period else trs
+    return sum(window) / max(len(window), 1)
 
-def calc_atr(candles, period=14):
-    tr_l = []
-    for i in range(1, len(candles)):
-        hl=candles[i]["h"]-candles[i]["l"]
-        hc=abs(candles[i]["h"]-candles[i-1]["c"])
-        lc=abs(candles[i]["l"]-candles[i-1]["c"])
-        tr_l.append(max(hl,hc,lc))
-    return sum(tr_l[-period:])/period if tr_l else 0
 
-def calc_bb(candles, period=20):
-    closes = [c["c"] for c in candles[-period:]]
-    if len(closes) < period: return 0.5
-    mid = sum(closes)/period
-    std = math.sqrt(sum((x-mid)**2 for x in closes)/period)
-    upper, lower = mid+2*std, mid-2*std
-    lp = candles[-1]["c"]
-    return round((lp-lower)/(upper-lower),2) if upper>lower else 0.5
+def find_swings(candles: List[Dict[str, float]], lookback: int = 2) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
+    highs: List[Tuple[int, float]] = []
+    lows: List[Tuple[int, float]] = []
+    for i in range(lookback, len(candles) - lookback):
+        h = candles[i]["high"]
+        l = candles[i]["low"]
+        if all(h >= candles[j]["high"] for j in range(i - lookback, i + lookback + 1)) and any(
+            h > candles[j]["high"] for j in range(i - lookback, i + lookback + 1) if j != i
+        ):
+            highs.append((i, h))
+        if all(l <= candles[j]["low"] for j in range(i - lookback, i + lookback + 1)) and any(
+            l < candles[j]["low"] for j in range(i - lookback, i + lookback + 1) if j != i
+        ):
+            lows.append((i, l))
+    return highs, lows
 
-def detect_divergence(candles):
-    if len(candles) < 30: return False, False
-    closes = [c["c"] for c in candles]
-    rsi_arr = []
-    period = 14
-    gains = losses = 0
-    for i in range(1, period+1):
-        d = closes[i]-closes[i-1]
-        if d>=0: gains+=d
-        else: losses-=d
-    ag, al = gains/period, losses/period
-    rsi_arr.append(50)
-    for i in range(period+1, len(closes)):
-        d = closes[i]-closes[i-1]
-        ag = ((ag*(period-1))+(d if d>0 else 0))/period
-        al = ((al*(period-1))+(-d if d<0 else 0))/period
-        rsi_arr.append(100 if al==0 else 100-(100/(1+ag/al)))
-    recent = candles[-20:]; rr = rsi_arr[-20:]
-    ph=[]; pl=[]
-    for i in range(2,len(recent)-2):
-        if recent[i]["h"]>recent[i-1]["h"] and recent[i]["h"]>recent[i-2]["h"] and recent[i]["h"]>recent[i+1]["h"] and recent[i]["h"]>recent[i+2]["h"]:
-            ph.append({"i":i,"v":recent[i]["h"]})
-        if recent[i]["l"]<recent[i-1]["l"] and recent[i]["l"]<recent[i-2]["l"] and recent[i]["l"]<recent[i+1]["l"] and recent[i]["l"]<recent[i+2]["l"]:
-            pl.append({"i":i,"v":recent[i]["l"]})
-    bull = bear = False
-    if len(ph)>=2:
-        p1,p2=ph[-2],ph[-1]
-        if p2["v"]>p1["v"] and rr[p2["i"]]<rr[p1["i"]]: bear=True
-    if len(pl)>=2:
-        p1,p2=pl[-2],pl[-1]
-        if p2["v"]<p1["v"] and rr[p2["i"]]>rr[p1["i"]]: bull=True
-    return bull, bear
 
-def detect_bos(candles):
-    n = len(candles)
-    if n < 20: return "none"
-    sl = candles[-20:]
-    sh=[]; sv=[]
-    for i in range(2,len(sl)-2):
-        if sl[i]["h"]>sl[i-1]["h"] and sl[i]["h"]>sl[i-2]["h"] and sl[i]["h"]>sl[i+1]["h"] and sl[i]["h"]>sl[i+2]["h"]:
-            sh.append(sl[i]["h"])
-        if sl[i]["l"]<sl[i-1]["l"] and sl[i]["l"]<sl[i-2]["l"] and sl[i]["l"]<sl[i+1]["l"] and sl[i]["l"]<sl[i+2]["l"]:
-            sv.append(sl[i]["l"])
-    lp = candles[-1]["c"]
-    if len(sh)>=2 and lp>sh[-2]: return "bullish"
-    if len(sv)>=2 and lp<sv[-2]: return "bearish"
-    return "none"
+def detect_structure(candles: List[Dict[str, float]]) -> Dict[str, Any]:
+    closes = [c["close"] for c in candles]
+    ema20 = ema(closes, 20)
+    ema50 = ema(closes, 50)
+    swing_highs, swing_lows = find_swings(candles, lookback=2)
 
-def detect_fvg(candles):
-    n = len(candles)
-    if n < 3: return "none"
-    c0,c2 = candles[-1],candles[-3]
-    if c0["l"]>c2["h"]: return "bullish"
-    if c0["h"]<c2["l"]: return "bearish"
-    return "none"
+    last_close = closes[-1]
+    e20 = ema20[-1] if ema20[-1] is not None else last_close
+    e50 = ema50[-1] if ema50[-1] is not None else last_close
 
-def detect_liq_sweep(candles):
-    if len(candles) < 20: return "none"
-    rec=candles[-10:]; prior=candles[-20:-10]
-    sw_h=max(c["h"] for c in rec); sw_l=min(c["l"] for c in rec)
-    pr_h=max(c["h"] for c in prior); pr_l=min(c["l"] for c in prior)
-    lp=candles[-1]["c"]
-    if sw_l<pr_l and lp>pr_l: return "bullish"
-    if sw_h>pr_h and lp<pr_h: return "bearish"
-    return "none"
+    event = "NONE"
+    bias = "NEUTRAL"
 
-def calc_pd_zone(candles):
-    highs=[c["h"] for c in candles[-20:]]; lows=[c["l"] for c in candles[-20:]]
-    rng_h=max(highs); rng_l=min(lows); rng=rng_h-rng_l
-    lp=candles[-1]["c"]
-    pct=((lp-rng_l)/rng*100) if rng>0 else 50
-    if pct<37.5: return "DISCOUNT"
-    if pct>62.5: return "PREMIUM"
-    return "EQUILIBRIUM"
+    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
+        prev_sh, last_sh = swing_highs[-2][1], swing_highs[-1][1]
+        prev_sl, last_sl = swing_lows[-2][1], swing_lows[-1][1]
 
-# ── 3 AGENT VOTING ────────────────────────────────────────────────────────────
-def run_agents(candles, div_bull, div_bear, htf_bias, pair):
-    closes=[c["c"] for c in candles]
-    rsi=calc_rsi(candles)
-    hist,hist_mom=calc_macd(candles)
-    lp=candles[-1]["c"]
+        # ChoCH vs BOS
+        if last_close > last_sh and last_sh >= prev_sh:
+            event = "BOS_BULL"
+            bias = "BULLISH"
+        elif last_close > last_sh and last_sh < prev_sh:
+            event = "CHOCH_BULL"
+            bias = "BULLISH"
+        elif last_close < last_sl and last_sl <= prev_sl:
+            event = "BOS_BEAR"
+            bias = "BEARISH"
+        elif last_close < last_sl and last_sl > prev_sl:
+            event = "CHOCH_BEAR"
+            bias = "BEARISH"
 
-    # Technical Agent
-    bos=detect_bos(candles); fvg=detect_fvg(candles); liq=detect_liq_sweep(candles)
-    tech=0
-    if bos=="bullish": tech+=0.4
-    if bos=="bearish": tech-=0.4
-    if fvg=="bullish": tech+=0.2
-    if fvg=="bearish": tech-=0.2
-    if liq=="bullish": tech+=0.3
-    if liq=="bearish": tech-=0.3
-    tech=max(-1,min(1,tech))
+    if bias == "NEUTRAL":
+        if last_close > e20 and e20 >= e50:
+            bias = "BULLISH"
+        elif last_close < e20 and e20 <= e50:
+            bias = "BEARISH"
 
-    # Sentiment Agent
-    sent=0
-    if rsi<30: sent=0.8
-    elif rsi<45: sent=0.3
-    elif rsi>70: sent=-0.8
-    elif rsi>55: sent=-0.3
-    if hist>0 and hist_mom>0: sent+=0.2
-    if hist<0 and hist_mom<0: sent-=0.2
-    if htf_bias=="bullish": sent+=0.15
-    if htf_bias=="bearish": sent-=0.15
-    if div_bull: sent+=0.2
-    if div_bear: sent-=0.2
-    sent=max(-1,min(1,sent))
+    # Zone Supply / Demand simplificate pe baza ultimelor impulsuri
+    demand_zone: Optional[Tuple[float, float]] = None
+    supply_zone: Optional[Tuple[float, float]] = None
+    avg_body = sum(abs(c["close"] - c["open"]) for c in candles[-20:]) / max(len(candles[-20:]), 1)
 
-    # Risk Agent
-    risk=0
-    atr=calc_atr(candles); atr_pct=atr/lp*100 if lp>0 else 0
-    if 0.05<atr_pct<0.4: risk=0.5
-    elif atr_pct>=0.4: risk=-0.2
-    if is_good_session(pair): risk+=0.3
-    risk=max(-1,min(1,risk))
+    for i in range(2, len(candles) - 1):
+        c_prev = candles[i - 1]
+        c_imp = candles[i]
+        body_imp = abs(c_imp["close"] - c_imp["open"])
+        if c_imp["close"] > c_imp["open"] and body_imp >= 1.6 * avg_body:
+            low_base = min(c_prev["low"], candles[i - 2]["low"])
+            high_base = max(c_prev["high"], candles[i - 2]["high"])
+            demand_zone = (low_base, min(high_base, c_imp["open"]))
+        elif c_imp["close"] < c_imp["open"] and body_imp >= 1.6 * avg_body:
+            low_base = min(c_prev["low"], candles[i - 2]["low"])
+            high_base = max(c_prev["high"], candles[i - 2]["high"])
+            supply_zone = (max(low_base, c_imp["close"]), high_base)
 
-    # Weighted vote
-    final=(tech*1.0+sent*1.0+risk*1.0)/3
-    return round(tech,2), round(sent,2), round(risk,2), round(final,2)
+    # Suport / Rezistență din ultimele swing-uri
+    resistance = swing_highs[-1][1] if swing_highs else max(c["high"] for c in candles[-15:])
+    support = swing_lows[-1][1] if swing_lows else min(c["low"] for c in candles[-15:])
 
-# ── SCORE ─────────────────────────────────────────────────────────────────────
-def calc_score(candles, pair, htf_bias):
-    if len(candles)<30: return 0
-    closes=[c["c"] for c in candles]; lp=candles[-1]["c"]
-    rsi=calc_rsi(candles)
-    hist,hist_mom=calc_macd(candles)
-    adx=calc_adx(candles)
-    atr=calc_atr(candles); atr_pct=atr/lp*100 if lp>0 else 0
-    bb=calc_bb(candles)
-    div_bull,div_bear=detect_divergence(candles)
-    liq=detect_liq_sweep(candles)
-    bos=detect_bos(candles)
-    zone=calc_pd_zone(candles)
-    sess=is_good_session(pair)
+    # Flush la suport/rezistență locală pe ultimele 4 lumânări
+    recent_low = min(c["low"] for c in candles[-4:])
+    recent_high = max(c["high"] for c in candles[-4:])
+    flush_bull = recent_low < support and last_close > support
+    flush_bear = recent_high > resistance and last_close < resistance
 
-    e20=ema(closes,20)[-1]; e50=ema(closes,min(50,len(closes)-1))[-1]
-    trend=1.0 if lp>e20>e50 else -1.0 if lp<e20<e50 else 0.3
+    # Base (consolidare strânsă / Stage 1) pe ultimele 3-5 lumânări
+    base_slice = candles[-4:]
+    base_range = max(c["high"] for c in base_slice) - min(c["low"] for c in base_slice)
+    cur_atr = max(atr(candles), 1e-6)
+    has_base = base_range <= 1.25 * cur_atr
 
-    t1=trend*15+(0.8 if htf_bias=="bullish" else -0.8 if htf_bias=="bearish" else 0)*12
-    t2=(0.7 if rsi<35 else -0.7 if rsi>65 else 0)*12+(0.9 if hist_mom>0 else -0.9)*10+(6 if div_bull or div_bear else 0)
-    t3=(1.0 if sess else -0.3)*8
-    t4=(0.9 if liq=="bullish" else -0.9 if liq=="bearish" else 0)*12+(0.5 if bos=="bullish" else -0.5 if bos=="bearish" else 0)*8+(5 if zone=="DISCOUNT" and trend>0 else 5 if zone=="PREMIUM" and trend<0 else 0)
-    t5=(0.8 if 0.05<atr_pct<0.3 else -0.2)*6+(8 if adx>25 else -5)+(6 if bb<0.2 and trend>0 else 6 if bb>0.8 and trend<0 else 0)
-    t6=(8 if adx>25 and sess else 0)+(7 if zone=="DISCOUNT" and liq=="bullish" else 7 if zone=="PREMIUM" and liq=="bearish" else 0)+(6 if htf_bias!="neutral" and adx>25 else 0)
-
-    raw=t1+t2+t3+t4+t5+t6
-    prob=round(100/(1+math.exp(-raw/15)))
-    return prob
-
-# ── CLAUDE AI DECISION ────────────────────────────────────────────────────────
-def claude_decision(pair, tf, candles, score, htf_bias, agents, adx, rsi, bb, zone, liq, bos, div_bull, div_bear):
-    lp=candles[-1]["c"]; d=dp(pair); sess=get_session()
-    tech,sent,risk,final=agents
-    last5=" ".join([("UP" if c["c"]>=c["o"] else "DN")+"@"+str(round(c["c"],d)) for c in candles[-5:]])
-
-    prompt=f"""You are an elite SMC forex trader. Analyse {pair} on {tf}.
-
-Price: {round(lp,d)}
-Score: {score}/100
-Session: {sess}
-HTF Bias (4H): {htf_bias.upper()}
-
-Indicators:
-- ADX(14): {adx} {'STRONG' if adx>25 else 'WEAK'}
-- RSI(14): {rsi} {'OVERSOLD' if rsi<30 else 'OVERBOUGHT' if rsi>70 else 'NEUTRAL'}
-- BB%: {bb} {'LOW' if bb<0.2 else 'HIGH' if bb>0.8 else 'MID'}
-- P/D Zone: {zone}
-- Liquidity: {liq}
-- BOS: {bos}
-- Divergence: {'BULLISH' if div_bull else 'BEARISH' if div_bear else 'NONE'}
-
-Agent Voting:
-- Technical: {tech}
-- Sentiment: {sent}
-- Risk: {risk}
-- Final Vote: {final} => {'BUY' if final>0.1 else 'SELL' if final<-0.1 else 'WAIT'}
-
-Last 5 candles: {last5}
-
-Rules:
-- Only BUY or SELL if ALL conditions align
-- ADX must be > 25 for valid signal
-- R:R minimum 2:1
-- If any doubt, output WAIT
-
-Respond ONLY with valid JSON:
-{{"decision":"BUY or SELL or WAIT","confidence":0-100,"entry":{round(lp,d)},"stopLoss":number,"takeProfit1":number,"takeProfit2":number,"takeProfit3":number,"riskReward":"X:1","bias":"bullish or bearish or neutral","reasoning":"max 1 sentence"}}"""
-
-    try:
-        r=requests.post("https://api.anthropic.com/v1/messages",
-            headers={"Content-Type":"application/json","x-api-key":ANTHROPIC_KEY,"anthropic-version":"2023-06-01"},
-            json={"model":"claude-haiku-4-5-20251001","max_tokens":300,"messages":[{"role":"user","content":prompt}]},
-            timeout=30)
-        data=r.json()
-        txt="".join(b.get("text","") for b in data.get("content",[]) if b.get("type")=="text")
-        s=txt.find("{"); e=txt.rfind("}")
-        if s>=0 and e>s:
-            return json.loads(txt[s:e+1])
-    except Exception as ex:
-        print(f"Claude error: {ex}")
-    return None
-
-# ── SEND SIGNAL ───────────────────────────────────────────────────────────────
-def send_signal(pair, tf, parsed, score, sess):
-    d=dp(pair); p=pm(pair)
-    fv=lambda v: str(round(v,d)) if v and not math.isnan(v) else "--"
-    entry=parsed.get("entry",0)
-    sl=parsed.get("stopLoss",0)
-    tp1=parsed.get("takeProfit1",0)
-    tp2=parsed.get("takeProfit2",0)
-    tp3=parsed.get("takeProfit3",0)
-    rr=parsed.get("riskReward","--")
-    dec=parsed.get("decision","")
-    reason=parsed.get("reasoning","--")
-    arrow="UP" if dec=="BUY" else "DN"
-    slp=round(abs(entry-sl)*p) if entry and sl else "--"
-    t1p=round(abs(tp1-entry)*p) if tp1 and entry else "--"
-    lots=round(min(max(10/(slp*10),0.01),10),2) if isinstance(slp,int) and slp>0 else 0.01
-
-    msg=(
-        f"<b>PatternScan Signal</b>\n\n"
-        f"<b>{arrow} {dec} {pair}</b>\n"
-        f"TF: {tf} | Score: {score}/100\n"
-        f"Session: {sess}\n\n"
-        f"Entry:  <code>{fv(entry)}</code>\n"
-        f"SL:     <code>{fv(sl)}</code> (-{slp} pips)\n"
-        f"TP1:    <code>{fv(tp1)}</code> (+{t1p} pips)\n"
-        f"TP2:    <code>{fv(tp2)}</code>\n"
-        f"TP3:    <code>{fv(tp3)}</code>\n"
-        f"R:R:    {rr} | Lots: {lots}\n\n"
-        f"<i>{reason}</i>\n\n"
-        f"<i>PatternScan AI Terminal</i>"
-    )
-    tg_send(msg)
-    print(f"Signal sent: {dec} {pair} Score:{score}")
-
-# ── RULE-BASED DECISION (free, used when no Claude key or Claude fails) ───────
-def rule_decision(pair, candles, score, htf_bias, agents, adx):
-    tech, sent, risk, final = agents
-    lp = candles[-1]["c"]; d = dp(pair)
-    if final > 0.1 and htf_bias == "bullish":
-        direction = "BUY"
-    elif final < -0.1 and htf_bias == "bearish":
-        direction = "SELL"
-    else:
-        return {"decision": "WAIT"}
-    atr = calc_atr(candles)
-    if atr <= 0:
-        return {"decision": "WAIT"}
-    sl_dist = atr * 1.5
-    sg = 1 if direction == "BUY" else -1
     return {
-        "decision": direction,
-        "entry": round(lp, d),
-        "stopLoss": round(lp - sg * sl_dist, d),
-        "takeProfit1": round(lp + sg * sl_dist * 2, d),
-        "takeProfit2": round(lp + sg * sl_dist * 3, d),
-        "takeProfit3": round(lp + sg * sl_dist * 4.5, d),
-        "riskReward": "2.0:1",
-        "reasoning": f"Scor {score}/100, agenti {final:+.2f}, HTF {htf_bias}, ADX {adx}"
+        "bias": bias,
+        "event": event,
+        "ema20": e20,
+        "ema50": e50,
+        "support": support,
+        "resistance": resistance,
+        "demand_zone": demand_zone,
+        "supply_zone": supply_zone,
+        "flush_bull": flush_bull,
+        "flush_bear": flush_bear,
+        "has_base": has_base,
+        "atr": cur_atr,
+        "last_close": last_close,
+        "swing_lows": swing_lows,
+        "swing_highs": swing_highs,
     }
 
-# ── MAIN LOOP ─────────────────────────────────────────────────────────────────
-def analyze_pair(pair):
-    # Primary TF candles
-    candles=fetch_candles(pair,"15min",60)
-    if len(candles)<50: return
-    time.sleep(10)  # respect 8 req/min limit
 
-    # Use last candles to estimate HTF bias (no extra API call)
-    closes=[c["c"] for c in candles]
-    ma50=sum(closes[-50:])/50 if len(closes)>=50 else sum(closes)/len(closes)
-    htf_bias="bullish" if closes[-1]>ma50 else "bearish" 
+def evaluate_evc(
+    c_1h: List[Dict[str, float]],
+    c_15m: List[Dict[str, float]],
+    c_entry: List[Dict[str, float]],
+    entry_tf: str,
+) -> Optional[Dict[str, Any]]:
+    ctx_1h = detect_structure(c_1h)
+    val_15m = detect_structure(c_15m)
+    ent_tf = detect_structure(c_entry)
 
-    # Score
-    score=calc_score(candles,pair,htf_bias)
-    if score<SCORE_THRESHOLD:
-        print(f"{pair}: Score {score} < {SCORE_THRESHOLD}, skip")
-        return
+    last_c = c_entry[-1]
+    entry_price = last_c["close"]
+    cur_atr = max(ent_tf["atr"], 1e-6)
 
-    # Indicators for Claude
-    adx=calc_adx(candles)
-    rsi=calc_rsi(candles)
-    bb=calc_bb(candles)
-    zone=calc_pd_zone(candles)
-    liq=detect_liq_sweep(candles)
-    bos=detect_bos(candles)
-    div_bull,div_bear=detect_divergence(candles)
-    agents=run_agents(candles,div_bull,div_bear,htf_bias,pair)
+    # Regula EVC BULLISH:
+    # 1H context bullish + 15M validare (re-test Demand / deasupra EMA50 / fără respingere bearish)
+    # + Entry TF (1m/5m) cu flush la suport local sau bază + structură bullish
+    near_demand_15m = False
+    if val_15m["demand_zone"]:
+        d_low, d_high = val_15m["demand_zone"]
+        pad = 0.6 * val_15m["atr"]
+        near_demand_15m = (d_low - pad) <= entry_price <= (d_high + pad)
 
-    # Claude AI decision
-    parsed=None
-    if ANTHROPIC_KEY:
-        parsed=claude_decision(pair,"15M",candles,score,htf_bias,agents,adx,rsi,bb,zone,liq,bos,div_bull,div_bear)
-    if not parsed:
-        parsed=rule_decision(pair,candles,score,htf_bias,agents,adx)
-    if parsed.get("decision")=="WAIT":
-        print(f"{pair}: WAIT")
-        return
+    bull_ok = (
+        ctx_1h["bias"] == "BULLISH"
+        and val_15m["bias"] in ("BULLISH", "NEUTRAL")
+        and (near_demand_15m or entry_price >= val_15m["ema50"] or val_15m["flush_bull"])
+        and ent_tf["bias"] == "BULLISH"
+        and (ent_tf["flush_bull"] or ent_tf["has_base"] or ent_tf["event"] in ("BOS_BULL", "CHOCH_BULL"))
+    )
 
-    # Avoid duplicate within 1 hour
-    key=f"{pair}_{parsed.get('decision')}"
-    if time.time()-last_signals.get(key,0)<3600:
-        print(f"{pair}: Duplicate signal, skip")
-        return
+    near_supply_15m = False
+    if val_15m["supply_zone"]:
+        s_low, s_high = val_15m["supply_zone"]
+        pad = 0.6 * val_15m["atr"]
+        near_supply_15m = (s_low - pad) <= entry_price <= (s_high + pad)
 
-    send_signal(pair,"15M",parsed,score,get_session())
-    last_signals[key]=time.time()
-    save_state(last_signals)
+    bear_ok = (
+        ctx_1h["bias"] == "BEARISH"
+        and val_15m["bias"] in ("BEARISH", "NEUTRAL")
+        and (near_supply_15m or entry_price <= val_15m["ema50"] or val_15m["flush_bear"])
+        and ent_tf["bias"] == "BEARISH"
+        and (ent_tf["flush_bear"] or ent_tf["has_base"] or ent_tf["event"] in ("BOS_BEAR", "CHOCH_BEAR"))
+    )
 
-def main():
-    if not (TG_TOKEN and TG_CHAT and TD_KEY):
-        print("Missing secrets: set TG_TOKEN, TG_CHAT, TD_KEY")
-        return
-    # Manual run from the Actions tab sends a test message, scheduled runs do not
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        tg_send("<b>PatternScan</b>\n\nScanner conectat. Semnalele vin cand score >= 70.")
-    if not is_market_open():
-        now2 = datetime.now(timezone.utc)
-        print(f"Market closed at {now2.strftime('%H:%M UTC')}. Exiting.")
-        return
+    if not bull_ok and not bear_ok:
+        return None
 
-    now = datetime.now(timezone.utc)
-    print(f"Scanning {len(PAIRS)} pairs at {now.strftime('%H:%M UTC')}...")
+    side = "BUY" if bull_ok else "SELL"
+    swing_low_ref = ent_tf["swing_lows"][-1][1] if ent_tf["swing_lows"] else entry_price - 1.5 * cur_atr
+    swing_high_ref = ent_tf["swing_highs"][-1][1] if ent_tf["swing_highs"] else entry_price + 1.5 * cur_atr
 
-    for pair in PAIRS:
+    if side == "BUY":
+        sl = min(swing_low_ref, entry_price - 1.2 * cur_atr) - 0.25 * cur_atr
+        risk = max(entry_price - sl, 1e-6)
+        tp1 = entry_price + 1.5 * risk
+        tp2 = entry_price + 2.5 * risk
+        tp3 = entry_price + 3.5 * risk
+    else:
+        sl = max(swing_high_ref, entry_price + 1.2 * cur_atr) + 0.25 * cur_atr
+        risk = max(sl - entry_price, 1e-6)
+        tp1 = entry_price - 1.5 * risk
+        tp2 = entry_price - 2.5 * risk
+        tp3 = entry_price - 3.5 * risk
+
+    return {
+        "side": side,
+        "entry_tf": entry_tf,
+        "entry": entry_price,
+        "sl": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "tp3": tp3,
+        "ctx_1h": ctx_1h,
+        "val_15m": val_15m,
+        "ent_tf": ent_tf,
+    }
+
+
+def to_oanda_instrument(symbol: str) -> str:
+    return symbol.replace("/", "_").upper()
+
+
+def format_price(symbol: str, price: float) -> str:
+    if "XAU" in symbol:
+        return f"{price:.2f}"
+    if "JPY" in symbol:
+        return f"{price:.3f}"
+    return f"{price:.5f}"
+
+
+def oanda_headers() -> Dict[str, str]:
+    return {
+        "Authorization": f"Bearer {OANDA_TOKEN}",
+        "Content-Type": "application/json",
+    }
+
+
+def get_open_oanda_trades() -> List[Dict[str, Any]]:
+    if not OANDA_TOKEN or not OANDA_ACCOUNT:
+        return []
+    url = f"{OANDA_PRACTICE_URL}/v3/accounts/{OANDA_ACCOUNT}/openTrades"
+    resp = requests.get(url, headers=oanda_headers(), timeout=15)
+    if resp.status_code != 200:
+        print(f"Eroare citire openTrades OANDA ({resp.status_code}): {resp.text}")
+        return []
+    return resp.json().get("trades", [])
+
+
+def place_oanda_demo_order(symbol: str, signal: Dict[str, Any]) -> str:
+    if not TRADING_ENABLED:
+        return "Observare doar (TRADING_ENABLED != true)"
+    if not OANDA_TOKEN or not OANDA_ACCOUNT:
+        return "Ordin demo NEPLASAT: lipsesc OANDA_TOKEN sau OANDA_ACCOUNT"
+
+    open_trades = get_open_oanda_trades()
+    instrument = to_oanda_instrument(symbol)
+
+    if len(open_trades) >= MAX_OPEN_TRADES:
+        return f"Ordin demo NEPLASAT: atins maximul de {MAX_OPEN_TRADES} poziții deschise"
+    if any(t.get("instrument") == instrument for t in open_trades):
+        return f"Ordin demo NEPLASAT: există deja o poziție deschisă pe {instrument}"
+
+    units = 1 if "XAU" in symbol else 1000
+    if signal["side"] == "SELL":
+        units = -abs(units)
+    else:
+        units = abs(units)
+
+    decimals = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
+    payload = {
+        "order": {
+            "instrument": instrument,
+            "units": str(units),
+            "type": "MARKET",
+            "timeInForce": "FOK",
+            "stopLossOnFill": {"price": f"{signal['sl']:.{decimals}f}"},
+            "takeProfitOnFill": {"price": f"{signal['tp1']:.{decimals}f}"},
+        }
+    }
+
+    url = f"{OANDA_PRACTICE_URL}/v3/accounts/{OANDA_ACCOUNT}/orders"
+    resp = requests.post(url, headers=oanda_headers(), json=payload, timeout=15)
+    if resp.status_code in (200, 201):
+        return f"Ordin demo plasat ({instrument}, {units} unități, TP1)"
+    return f"Ordin demo NEPLASAT ({resp.status_code}): {resp.text}"
+
+
+def append_journal(entry: Dict[str, Any]) -> None:
+    history: List[Dict[str, Any]] = []
+    if JOURNAL_PATH.exists():
         try:
-            analyze_pair(pair)
-        except Exception as e:
-            print(f"Error {pair}: {e}")
-        time.sleep(10)
+            history = json.loads(JOURNAL_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            history = []
+    history.append(entry)
+    JOURNAL_PATH.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print("Scan complete.")
 
-if __name__=="__main__":
+def main() -> None:
+    entry_tf = ENTRY_TF if ENTRY_TF in ("1m", "5m") else "5m"
+    print(f"Pornire scanner EVC (1h -> 15m -> {entry_tf} Entry) | TRADING_ENABLED={TRADING_ENABLED}")
+
+    for symbol in PAIRS:
+        try:
+            c_1h = fetch_candles(symbol, "1h", outputsize=70)
+            c_15m = fetch_candles(symbol, "15m", outputsize=70)
+            c_ent = fetch_candles(symbol, entry_tf, outputsize=70)
+
+            sig = evaluate_evc(c_1h, c_15m, c_ent, entry_tf)
+            if not sig:
+                print(f"{symbol}: WAIT (fără aliniere completă EVC pe 1h/15m/{entry_tf})")
+                continue
+
+            order_status = place_oanda_demo_order(symbol, sig)
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            record = {
+                "timestamp": now_iso,
+                "symbol": symbol,
+                "side": sig["side"],
+                "entry_tf": entry_tf,
+                "entry": sig["entry"],
+                "sl": sig["sl"],
+                "tp1": sig["tp1"],
+                "tp2": sig["tp2"],
+                "tp3": sig["tp3"],
+                "context_1h_bias": sig["ctx_1h"]["bias"],
+                "context_1h_event": sig["ctx_1h"]["event"],
+                "validation_15m_bias": sig["val_15m"]["bias"],
+                "entry_event": sig["ent_tf"]["event"],
+                "flush": sig["ent_tf"]["flush_bull"] if sig["side"] == "BUY" else sig["ent_tf"]["flush_bear"],
+                "base_stage1": sig["ent_tf"]["has_base"],
+                "order_status": order_status,
+                "outcome": "OPEN",
+                "note": "",
+            }
+            append_journal(record)
+
+            msg = (
+                f"<b>{symbol}</b> — <b>{sig['side']}</b> (EVC | Entry {entry_tf})\n"
+                f"1H Context: <code>{sig['ctx_1h']['bias']}</code> ({sig['ctx_1h']['event']})\n"
+                f"15M Validation: <code>{sig['val_15m']['bias']}</code>\n"
+                f"Entry: <code>{format_price(symbol, sig['entry'])}</code>\n"
+                f"SL: <code>{format_price(symbol, sig['sl'])}</code>\n"
+                f"TP1: <code>{format_price(symbol, sig['tp1'])}</code> | "
+                f"TP2: <code>{format_price(symbol, sig['tp2'])}</code> | "
+                f"TP3: <code>{format_price(symbol, sig['tp3'])}</code>\n"
+                f"Demo: <i>{order_status}</i>"
+            )
+            send_telegram(msg)
+            print(f"{symbol}: {sig['side']} emis -> {order_status}")
+
+        except Exception as exc:
+            print(f"Eroare pe {symbol}: {exc}")
+
+
+if __name__ == "__main__":
     main()
