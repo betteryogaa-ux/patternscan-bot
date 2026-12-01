@@ -67,5 +67,28 @@
     "outcome": "WIN",
     "rr": 2.0,
     "note": "Importat din jurnalul EVC (+2.0R)"
+  },
+  {
+    "timestamp": "2026-12-01T23:00:49.947796+00:00",
+    "symbol": "EUR/USD",
+    "side": "SELL",
+    "entry_tf": "5m",
+    "entry": 1.08586,
+    "sl": 1.0861805357142857,
+    "tp1": 1.0853791964285715,
+    "tp2": 1.0850586607142858,
+    "tp3": 1.084738125,
+    "score": 75,
+    "context_1h_bias": "BEARISH",
+    "context_1h_event": "NONE",
+    "validation_15m_bias": "BEARISH",
+    "entry_event": "NONE",
+    "flush": false,
+    "base_stage1": true,
+    "order_status": "Observare doar (TRADING_ENABLED != true)",
+    "outcome": "LOSS",
+    "rr": -1.0,
+    "note": "",
+    "closed_at": "2026-12-01T23:02:06.422166+00:00"
   }
 ]

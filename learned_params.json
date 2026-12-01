@@ -1,0 +1,9 @@
+{
+  "min_score": 65,
+  "require_flush_or_base": true,
+  "closed_trades_evaluated": 4,
+  "win_rate": 50.0,
+  "avg_rr": 0.75,
+  "last_updated": "2026-12-01T23:02:06.422360+00:00",
+  "total_rr": 3.0
+}
