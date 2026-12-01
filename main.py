@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 import requests
@@ -20,6 +21,7 @@ PAIRS = [
 ]
 MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "3"))
 JOURNAL_PATH = Path(os.getenv("JOURNAL_PATH", "trade_journal.json"))
+REQUEST_DELAY = float(os.getenv("TD_REQUEST_DELAY", "8.5"))
 
 TD_BASE_URL = "https://api.twelvedata.com/time_series"
 OANDA_PRACTICE_URL = "https://api-fxpractice.oanda.com"
@@ -38,6 +40,8 @@ TF_TO_TD = {
     "4h": "4h",
     "4H": "4h",
 }
+
+_recent_request_times = []
 
 
 def normalize_entry_tf(raw_tf):
@@ -65,7 +69,26 @@ def send_telegram(text):
         print(f"Excepție Telegram: {exc}")
 
 
-def fetch_candles(symbol, interval, outputsize=80):
+def pace_twelvedata_requests(max_per_minute=8):
+    now = time.monotonic()
+    while _recent_request_times and now - _recent_request_times[0] >= 60.0:
+        _recent_request_times.pop(0)
+    if len(_recent_request_times) >= max_per_minute:
+        sleep_for = 60.5 - (now - _recent_request_times[0])
+        if sleep_for > 0:
+            print(f"Pauză {sleep_for:.1f}s pentru resetarea limitei de {max_per_minute} credite/minut...")
+            time.sleep(sleep_for)
+            now = time.monotonic()
+            while _recent_request_times and now - _recent_request_times[0] >= 60.0:
+                _recent_request_times.pop(0)
+    if _recent_request_times and REQUEST_DELAY > 0:
+        since_last = now - _recent_request_times[-1]
+        if since_last < REQUEST_DELAY:
+            time.sleep(REQUEST_DELAY - since_last)
+    _recent_request_times.append(time.monotonic())
+
+
+def fetch_candles(symbol, interval, outputsize=70):
     if not TD_API_KEY:
         raise RuntimeError("Lipsește TD_KEY din environment/secrets.")
     td_interval = TF_TO_TD.get(
@@ -79,22 +102,32 @@ def fetch_candles(symbol, interval, outputsize=80):
         "apikey": TD_API_KEY,
         "format": "JSON",
     }
-    resp = requests.get(TD_BASE_URL, params=params, timeout=20)
-    data = resp.json()
-    if "values" not in data:
+
+    for attempt in range(2):
+        pace_twelvedata_requests(max_per_minute=8)
+        resp = requests.get(TD_BASE_URL, params=params, timeout=20)
+        data = resp.json()
+        if "values" in data:
+            candles = []
+            for row in reversed(data["values"]):
+                candles.append({
+                    "datetime": row["datetime"],
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                })
+            return candles
+
         msg = data.get("message", str(data))
+        if "API credits" in msg and attempt == 0:
+            print(f"Limită atinsă pe {symbol} [{td_interval}], aștept 61s și reîncerc...")
+            time.sleep(61.0)
+            _recent_request_times.clear()
+            continue
         raise RuntimeError(f"Twelve Data {symbol} [{td_interval}]: {msg}")
 
-    candles = []
-    for row in reversed(data["values"]):
-        candles.append({
-            "datetime": row["datetime"],
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
-        })
-    return candles
+    raise RuntimeError(f"Twelve Data {symbol} [{td_interval}]: eșec după reîncercare")
 
 
 def ema(values, period):
