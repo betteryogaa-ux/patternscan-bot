@@ -1,667 +1,465 @@
 import json
+import logging
 import os
-import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
 import requests
 
-TD_API_KEY = os.getenv("TD_KEY", "").strip()
-TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
-TG_CHAT = os.getenv("TG_CHAT", "").strip()
+# ---------------------------------------------------------------------------
+# Configurații generale & logging
+# ---------------------------------------------------------------------------
+TIMEZONE = os.environ.get("TIMEZONE", "Europe/Bucharest")
+SYMBOL = "XAU/USD"
+CONFIG_FILE = Path("config.json")
+JOURNAL_FILE = Path("trade_journal.json")
 
-OANDA_TOKEN = os.getenv("OANDA_TOKEN", "").strip()
-OANDA_ACCOUNT = os.getenv("OANDA_ACCOUNT", "").strip()
-TRADING_ENABLED = os.getenv("TRADING_ENABLED", "false").strip().lower() == "true"
-
-RAW_ENTRY_TF = os.getenv("ENTRY_TF", "5m").strip()
-PAIRS = [
-    p.strip().upper()
-    for p in os.getenv("SCAN_PAIRS", "EUR/USD,GBP/USD,USD/JPY,XAU/USD").split(",")
-    if p.strip()
-]
-MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "3"))
-JOURNAL_PATH = Path(os.getenv("JOURNAL_PATH", "trade_journal.json"))
-PARAMS_PATH = Path(os.getenv("PARAMS_PATH", "learned_params.json"))
-REQUEST_DELAY = float(os.getenv("TD_REQUEST_DELAY", "8.5"))
-
-TD_BASE_URL = "https://api.twelvedata.com/time_series"
-OANDA_PRACTICE_URL = "https://api-fxpractice.oanda.com"
-
-TF_TO_TD = {
-    "1m": "1min",
-    "1min": "1min",
-    "5m": "5min",
-    "5min": "5min",
-    "15m": "15min",
-    "15min": "15min",
-    "30m": "30min",
-    "30min": "30min",
-    "1h": "1h",
-    "1H": "1h",
-    "4h": "4h",
-    "4H": "4h",
-}
-
-DEFAULT_LEARNED_PARAMS = {
-    "min_score": 65,
-    "require_flush_or_base": True,
-    "closed_trades_evaluated": 0,
-    "win_rate": 0.0,
-    "avg_rr": 0.0,
-    "last_updated": None,
-}
-
-_recent_request_times = []
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("evc_bot")
 
 
-def normalize_entry_tf(raw_tf):
-    cleaned = raw_tf.strip().lower()
-    if cleaned in ("1m", "1min"):
-        return "1m"
-    if cleaned in ("5m", "5min"):
-        return "5m"
-    return "5m"
-
-
-def load_journal():
-    if not JOURNAL_PATH.exists():
-        return []
+def now_local() -> datetime:
+    """Returnează data și ora curentă în fusul orar configurat (ex. Europe/Bucharest)."""
     try:
-        data = json.loads(JOURNAL_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
-
-
-def save_journal(history):
-    JOURNAL_PATH.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def load_learned_params():
-    params = dict(DEFAULT_LEARNED_PARAMS)
-    if PARAMS_PATH.exists():
-        try:
-            saved = json.loads(PARAMS_PATH.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                params.update(saved)
-        except Exception:
-            pass
-    return params
-
-
-def save_learned_params(params):
-    PARAMS_PATH.write_text(json.dumps(params, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def send_telegram(text):
-    if not TG_TOKEN or not TG_CHAT:
-        print("Telegram neconfigurat (lipsesc TG_TOKEN sau TG_CHAT).")
-        return
-    try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-            json={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML"},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            print(f"Eroare Telegram ({resp.status_code}): {resp.text}")
+        return datetime.now(ZoneInfo(TIMEZONE))
     except Exception as exc:
-        print(f"Excepție Telegram: {exc}")
+        logger.warning("Fus orar invalid '%s' (%s), revin la Europe/Bucharest.", TIMEZONE, exc)
+        return datetime.now(ZoneInfo("Europe/Bucharest"))
 
 
-def pace_twelvedata_requests(max_per_minute=8):
-    now = time.monotonic()
-    while _recent_request_times and now - _recent_request_times[0] >= 60.0:
-        _recent_request_times.pop(0)
-    if len(_recent_request_times) >= max_per_minute:
-        sleep_for = 60.5 - (now - _recent_request_times[0])
-        if sleep_for > 0:
-            print(f"Pauză {sleep_for:.1f}s pentru resetarea limitei de {max_per_minute} credite/minut...")
-            time.sleep(sleep_for)
-            now = time.monotonic()
-            while _recent_request_times and now - _recent_request_times[0] >= 60.0:
-                _recent_request_times.pop(0)
-    if _recent_request_times and REQUEST_DELAY > 0:
-        since_last = now - _recent_request_times[-1]
-        if since_last < REQUEST_DELAY:
-            time.sleep(REQUEST_DELAY - since_last)
-    _recent_request_times.append(time.monotonic())
-
-
-def fetch_candles(symbol, interval, outputsize=70):
-    if not TD_API_KEY:
-        raise RuntimeError("Lipsește TD_KEY din environment/secrets.")
-    td_interval = TF_TO_TD.get(
-        interval.strip(),
-        TF_TO_TD.get(interval.strip().lower(), interval.strip()),
-    )
-    params = {
-        "symbol": symbol,
-        "interval": td_interval,
-        "outputsize": outputsize,
-        "apikey": TD_API_KEY,
-        "format": "JSON",
+# ---------------------------------------------------------------------------
+# Încărcare / salvare configurare și jurnal
+# ---------------------------------------------------------------------------
+def load_config(path: Path = CONFIG_FILE) -> Dict[str, Any]:
+    """Citește și validează config.json la fiecare rulare."""
+    default_config: Dict[str, Any] = {
+        "active_strategy": "opentime",
+        "account_balance": 10000.0,
+        "risk_percent": 1.0,
+        "pip_size": 0.10,
+        "sl_pips": 30,
+        "tp_pips": 60,
+        "strategies": {
+            "opentime": {
+                "enabled": True,
+                "short_hour": 18,
+                "short_minute": 45,
+                "close_hour": 20,
+                "close_minute": 45,
+            },
+            "sweep": {
+                "enabled": False,
+            },
+        },
     }
 
-    for attempt in range(2):
-        pace_twelvedata_requests(max_per_minute=8)
-        resp = requests.get(TD_BASE_URL, params=params, timeout=20)
-        data = resp.json()
-        if "values" in data:
-            candles = []
-            for row in reversed(data["values"]):
-                candles.append({
-                    "datetime": row["datetime"],
-                    "open": float(row["open"]),
-                    "high": float(row["high"]),
-                    "low": float(row["low"]),
-                    "close": float(row["close"]),
-                })
-            return candles
+    if not path.exists():
+        logger.warning("Fișierul %s lipsește. Folosesc configurația implicită.", path)
+        return default_config
 
-        msg = data.get("message", str(data))
-        if "API credits" in msg and attempt == 0:
-            print(f"Limită atinsă pe {symbol} [{td_interval}], aștept 61s și reîncerc...")
-            time.sleep(61.0)
-            _recent_request_times.clear()
-            continue
-        raise RuntimeError(f"Twelve Data {symbol} [{td_interval}]: {msg}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Structura config.json trebuie să fie un obiect JSON.")
 
-    raise RuntimeError(f"Twelve Data {symbol} [{td_interval}]: eșec după reîncercare")
+        merged = {**default_config, **raw}
+        strategies = {**default_config["strategies"]}
+        if isinstance(raw.get("strategies"), dict):
+            for key, val in raw["strategies"].items():
+                if isinstance(val, dict):
+                    strategies[key] = {**strategies.get(key, {}), **val}
+        merged["strategies"] = strategies
+        return merged
+    except Exception as exc:
+        logger.error("Eroare la citirea %s: %s. Folosesc configurația implicită.", path, exc)
+        return default_config
 
 
-def ema(values, period):
-    if len(values) < period:
-        return [None] * len(values)
-    k = 2.0 / (period + 1)
-    out = [None] * (period - 1)
-    sma = sum(values[:period]) / period
-    out.append(sma)
-    prev = sma
-    for val in values[period:]:
-        prev = val * k + prev * (1.0 - k)
-        out.append(prev)
-    return out
-
-
-def atr(candles, period=14):
-    if len(candles) < 2:
-        return 0.0005
-    trs = []
-    for i in range(1, len(candles)):
-        h = candles[i]["high"]
-        l = candles[i]["low"]
-        pc = candles[i - 1]["close"]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    window = trs[-period:] if len(trs) >= period else trs
-    return sum(window) / max(len(window), 1)
-
-
-def find_swings(candles, lookback=2):
-    highs = []
-    lows = []
-    for i in range(lookback, len(candles) - lookback):
-        h = candles[i]["high"]
-        l = candles[i]["low"]
-        if all(h >= candles[j]["high"] for j in range(i - lookback, i + lookback + 1)) and any(
-            h > candles[j]["high"] for j in range(i - lookback, i + lookback + 1) if j != i
-        ):
-            highs.append((i, h))
-        if all(l <= candles[j]["low"] for j in range(i - lookback, i + lookback + 1)) and any(
-            l < candles[j]["low"] for j in range(i - lookback, i + lookback + 1) if j != i
-        ):
-            lows.append((i, l))
-    return highs, lows
-
-
-def detect_structure(candles):
-    closes = [c["close"] for c in candles]
-    ema20 = ema(closes, 20)
-    ema50 = ema(closes, 50)
-    swing_highs, swing_lows = find_swings(candles, lookback=2)
-
-    last_close = closes[-1]
-    e20 = ema20[-1] if ema20[-1] is not None else last_close
-    e50 = ema50[-1] if ema50[-1] is not None else last_close
-
-    event = "NONE"
-    bias = "NEUTRAL"
-
-    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
-        prev_sh, last_sh = swing_highs[-2][1], swing_highs[-1][1]
-        prev_sl, last_sl = swing_lows[-2][1], swing_lows[-1][1]
-
-        if last_close > last_sh and last_sh >= prev_sh:
-            event = "BOS_BULL"
-            bias = "BULLISH"
-        elif last_close > last_sh and last_sh < prev_sh:
-            event = "CHOCH_BULL"
-            bias = "BULLISH"
-        elif last_close < last_sl and last_sl <= prev_sl:
-            event = "BOS_BEAR"
-            bias = "BEARISH"
-        elif last_close < last_sl and last_sl > prev_sl:
-            event = "CHOCH_BEAR"
-            bias = "BEARISH"
-
-    if bias == "NEUTRAL":
-        if last_close > e20 and e20 >= e50:
-            bias = "BULLISH"
-        elif last_close < e20 and e20 <= e50:
-            bias = "BEARISH"
-
-    demand_zone = None
-    supply_zone = None
-    avg_body = sum(abs(c["close"] - c["open"]) for c in candles[-20:]) / max(len(candles[-20:]), 1)
-
-    for i in range(2, len(candles) - 1):
-        c_prev = candles[i - 1]
-        c_imp = candles[i]
-        body_imp = abs(c_imp["close"] - c_imp["open"])
-        if c_imp["close"] > c_imp["open"] and body_imp >= 1.6 * avg_body:
-            low_base = min(c_prev["low"], candles[i - 2]["low"])
-            high_base = max(c_prev["high"], candles[i - 2]["high"])
-            demand_zone = (low_base, min(high_base, c_imp["open"]))
-        elif c_imp["close"] < c_imp["open"] and body_imp >= 1.6 * avg_body:
-            low_base = min(c_prev["low"], candles[i - 2]["low"])
-            high_base = max(c_prev["high"], candles[i - 2]["high"])
-            supply_zone = (max(low_base, c_imp["close"]), high_base)
-
-    resistance = swing_highs[-1][1] if swing_highs else max(c["high"] for c in candles[-15:])
-    support = swing_lows[-1][1] if swing_lows else min(c["low"] for c in candles[-15:])
-
-    recent_low = min(c["low"] for c in candles[-4:])
-    recent_high = max(c["high"] for c in candles[-4:])
-    flush_bull = recent_low < support and last_close > support
-    flush_bear = recent_high > resistance and last_close < resistance
-
-    base_slice = candles[-4:]
-    base_range = max(c["high"] for c in base_slice) - min(c["low"] for c in base_slice)
-    cur_atr = max(atr(candles), 1e-6)
-    has_base = base_range <= 1.25 * cur_atr
-
-    return {
-        "bias": bias,
-        "event": event,
-        "ema20": e20,
-        "ema50": e50,
-        "support": support,
-        "resistance": resistance,
-        "demand_zone": demand_zone,
-        "supply_zone": supply_zone,
-        "flush_bull": flush_bull,
-        "flush_bear": flush_bear,
-        "has_base": has_base,
-        "atr": cur_atr,
-        "last_close": last_close,
-        "swing_lows": swing_lows,
-        "swing_highs": swing_highs,
+def load_journal(path: Path = JOURNAL_FILE) -> Dict[str, Any]:
+    """Încarcă trade_journal.json și îl repară ușor dacă este corupt sau lipsă."""
+    default_journal: Dict[str, Any] = {
+        "trades": [],
+        "run_logs": [],
     }
 
+    if not path.exists():
+        return default_journal
 
-def evaluate_evc(c_1h, c_15m, c_entry, entry_tf, learned_params):
-    ctx_1h = detect_structure(c_1h)
-    val_15m = detect_structure(c_15m)
-    ent_tf = detect_structure(c_entry)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {"trades": data, "run_logs": []}
+        if isinstance(data, dict):
+            data.setdefault("trades", [])
+            data.setdefault("run_logs", [])
+            if not isinstance(data["trades"], list):
+                data["trades"] = []
+            if not isinstance(data["run_logs"], list):
+                data["run_logs"] = []
+            return data
+        raise ValueError("Format neașteptat în trade_journal.json")
+    except Exception as exc:
+        logger.error("Eroare la citirea %s: %s. Inițializez un jurnal nou.", path, exc)
+        return default_journal
 
-    last_c = c_entry[-1]
-    entry_price = last_c["close"]
-    cur_atr = max(ent_tf["atr"], 1e-6)
 
-    near_demand_15m = False
-    if val_15m["demand_zone"]:
-        d_low, d_high = val_15m["demand_zone"]
-        pad = 0.6 * val_15m["atr"]
-        near_demand_15m = (d_low - pad) <= entry_price <= (d_high + pad)
+def save_journal(journal: Dict[str, Any], path: Path = JOURNAL_FILE) -> None:
+    """Salvează trade_journal.json pe disc."""
+    try:
+        path.write_text(json.dumps(journal, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        logger.error("Nu am putut salva %s: %s", path, exc)
 
-    bull_ok = (
-        ctx_1h["bias"] == "BULLISH"
-        and val_15m["bias"] in ("BULLISH", "NEUTRAL")
-        and (near_demand_15m or entry_price >= val_15m["ema50"] or val_15m["flush_bull"])
-        and ent_tf["bias"] == "BULLISH"
-        and (ent_tf["flush_bull"] or ent_tf["has_base"] or ent_tf["event"] in ("BOS_BULL", "CHOCH_BULL"))
-    )
 
-    near_supply_15m = False
-    if val_15m["supply_zone"]:
-        s_low, s_high = val_15m["supply_zone"]
-        pad = 0.6 * val_15m["atr"]
-        near_supply_15m = (s_low - pad) <= entry_price <= (s_high + pad)
-
-    bear_ok = (
-        ctx_1h["bias"] == "BEARISH"
-        and val_15m["bias"] in ("BEARISH", "NEUTRAL")
-        and (near_supply_15m or entry_price <= val_15m["ema50"] or val_15m["flush_bear"])
-        and ent_tf["bias"] == "BEARISH"
-        and (ent_tf["flush_bear"] or ent_tf["has_base"] or ent_tf["event"] in ("BOS_BEAR", "CHOCH_BEAR"))
-    )
-
-    if not bull_ok and not bear_ok:
-        return None
-
-    side = "BUY" if bull_ok else "SELL"
-    has_flush = ent_tf["flush_bull"] if side == "BUY" else ent_tf["flush_bear"]
-    has_zone = near_demand_15m if side == "BUY" else near_supply_15m
-
-    score = 50
-    if ctx_1h["event"] != "NONE":
-        score += 10
-    if val_15m["bias"] == ("BULLISH" if side == "BUY" else "BEARISH"):
-        score += 10
-    if has_zone:
-        score += 10
-    if has_flush:
-        score += 10
-    if ent_tf["has_base"]:
-        score += 5
-    if ent_tf["event"] != "NONE":
-        score += 5
-
-    min_score = int(learned_params.get("min_score", 65))
-    if score < min_score:
-        return None
-    if learned_params.get("require_flush_or_base", True) and not (has_flush or ent_tf["has_base"]):
-        return None
-
-    swing_low_ref = ent_tf["swing_lows"][-1][1] if ent_tf["swing_lows"] else entry_price - 1.5 * cur_atr
-    swing_high_ref = ent_tf["swing_highs"][-1][1] if ent_tf["swing_highs"] else entry_price + 1.5 * cur_atr
-
-    if side == "BUY":
-        sl = min(swing_low_ref, entry_price - 1.2 * cur_atr) - 0.25 * cur_atr
-        risk = max(entry_price - sl, 1e-6)
-        tp1 = entry_price + 1.5 * risk
-        tp2 = entry_price + 2.5 * risk
-        tp3 = entry_price + 3.5 * risk
-    else:
-        sl = max(swing_high_ref, entry_price + 1.2 * cur_atr) + 0.25 * cur_atr
-        risk = max(sl - entry_price, 1e-6)
-        tp1 = entry_price - 1.5 * risk
-        tp2 = entry_price - 2.5 * risk
-        tp3 = entry_price - 3.5 * risk
-
-    return {
-        "side": side,
-        "entry_tf": entry_tf,
-        "entry": entry_price,
-        "sl": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "tp3": tp3,
-        "score": score,
-        "ctx_1h": ctx_1h,
-        "val_15m": val_15m,
-        "ent_tf": ent_tf,
+def append_run_log(
+    journal: Dict[str, Any],
+    strategy_name: str,
+    run_dt: datetime,
+    status: str,
+    details: str = "",
+) -> None:
+    """Adaugă o înregistrare de rulare în trade_journal.json."""
+    entry = {
+        "timestamp": run_dt.isoformat(),
+        "date": run_dt.strftime("%Y-%m-%d"),
+        "timezone": TIMEZONE,
+        "symbol": SYMBOL,
+        "strategy": strategy_name,
+        "status": status,
+        "details": details,
     }
+    journal.setdefault("run_logs", []).append(entry)
 
 
-def evaluate_open_journal_trades(history, candles_by_symbol):
-    changed = False
-    now_dt = datetime.now(timezone.utc)
-
-    for rec in history:
-        if rec.get("outcome") != "OPEN":
+def has_position_today(journal: Dict[str, Any], date_str: str, strategy_name: str = "opentime") -> bool:
+    """Verifică dacă există deja o poziție deschisă/înregistrată în ziua respectivă."""
+    trades: List[Dict[str, Any]] = journal.get("trades", [])
+    for trade in trades:
+        if not isinstance(trade, dict):
             continue
-        symbol = rec.get("symbol", "")
-        candles = candles_by_symbol.get(symbol)
-        if not candles:
-            continue
+        same_date = trade.get("date") == date_str or str(trade.get("timestamp", "")).startswith(date_str)
+        same_strategy = trade.get("strategy", "opentime") == strategy_name
+        is_open_or_entry = trade.get("event") in {"OPEN", "SIGNAL", None}
+        if same_date and same_strategy and is_open_or_entry:
+            return True
+    return False
 
-        ts_str = rec.get("timestamp", "")
+
+# ---------------------------------------------------------------------------
+# Preț curent XAU/USD & calcul lot
+# ---------------------------------------------------------------------------
+def fetch_xauusd_price() -> Optional[float]:
+    """
+    Obține prețul curent pentru XAU/USD de pe Twelve Data (cu fallback dacă lipsește cheia
+    sau apare o eroare de rețea).
+    """
+    api_key = os.environ.get("TWELVE_DATA_API_KEY", "").strip()
+    override_price = os.environ.get("XAUUSD_PRICE", "").strip()
+
+    if override_price:
         try:
-            opened_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-        except Exception:
-            opened_dt = now_dt
+            price = float(override_price)
+            logger.info("Folosesc prețul XAUUSD din XAUUSD_PRICE: %.2f", price)
+            return price
+        except ValueError:
+            logger.warning("Valoare invalidă în XAUUSD_PRICE: '%s'", override_price)
 
-        side = rec.get("side")
-        sl = float(rec.get("sl", 0))
-        tp1 = float(rec.get("tp1", 0))
-        tp2 = float(rec.get("tp2", tp1))
-        tp3 = float(rec.get("tp3", tp2))
+    if not api_key:
+        logger.warning("TWELVE_DATA_API_KEY nu este setată; nu pot prelua prețul live.")
+        return None
 
-        relevant_candles = [
-            c for c in candles
-            if c["datetime"].replace(" ", "T") >= opened_dt.strftime("%Y-%m-%dT%H:%M:%S")
-        ]
-        if not relevant_candles:
-            relevant_candles = candles[-3:]
+    url = "https://api.twelvedata.com/price"
+    params = {"symbol": SYMBOL, "apikey": api_key}
 
-        for c in relevant_candles:
-            hi, lo = c["high"], c["low"]
-            if side == "BUY":
-                if lo <= sl:
-                    rec["outcome"] = "LOSS"
-                    rec["rr"] = -1.0
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-                if hi >= tp3:
-                    rec["outcome"] = "WIN"
-                    rec["rr"] = 3.5
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-                if hi >= tp2:
-                    rec["outcome"] = "WIN"
-                    rec["rr"] = 2.5
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-                if hi >= tp1:
-                    rec["outcome"] = "WIN"
-                    rec["rr"] = 1.5
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-            elif side == "SELL":
-                if hi >= sl:
-                    rec["outcome"] = "LOSS"
-                    rec["rr"] = -1.0
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-                if lo <= tp3:
-                    rec["outcome"] = "WIN"
-                    rec["rr"] = 3.5
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-                if lo <= tp2:
-                    rec["outcome"] = "WIN"
-                    rec["rr"] = 2.5
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-                if lo <= tp1:
-                    rec["outcome"] = "WIN"
-                    rec["rr"] = 1.5
-                    rec["closed_at"] = now_dt.isoformat()
-                    changed = True
-                    break
-
-        if rec.get("outcome") == "OPEN" and (now_dt - opened_dt).total_seconds() >= 24 * 3600:
-            rec["outcome"] = "EXPIRED"
-            rec["rr"] = 0.0
-            rec["closed_at"] = now_dt.isoformat()
-            changed = True
-
-    return changed
+    try:
+        response = requests.get(url, params=params, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if "price" in payload:
+            price = float(payload["price"])
+            logger.info("Preț XAU/USD preluat de pe Twelve Data: %.2f", price)
+            return price
+        logger.error("Răspuns neașteptat de la Twelve Data: %s", payload)
+        return None
+    except requests.RequestException as exc:
+        logger.error("Eroare de rețea la preluarea prețului XAU/USD: %s", exc)
+        return None
+    except (ValueError, TypeError) as exc:
+        logger.error("Eroare la parsarea prețului XAU/USD: %s", exc)
+        return None
 
 
-def update_learned_params(history, params):
-    closed = [r for r in history if r.get("outcome") in ("WIN", "LOSS")]
-    total_closed = len(closed)
-    wins = sum(1 for r in closed if r.get("outcome") == "WIN")
-    win_rate = round((wins / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
-    total_rr = round(sum(float(r.get("rr", 0.0)) for r in closed), 2)
-    avg_rr = round(total_rr / total_closed, 2) if total_closed > 0 else 0.0
+def calculate_lot_size(balance: float, risk_percent: float, sl_pips: float, pip_size: float) -> float:
+    """
+    Calculează lotul recomandat pentru un risc procentual din balanță.
+    Pe XAU/USD standard (1 lot = 100 oz):
+    - dacă pip_size = 0.10 (10 cenți/pip), 1 pip pe 1.00 lot ≈ $10.00.
+    - valoarea unui pip pe 1.00 lot = 100 * pip_size.
+    """
+    if balance <= 0 or risk_percent <= 0 or sl_pips <= 0 or pip_size <= 0:
+        return 0.01
 
-    params["closed_trades_evaluated"] = total_closed
-    params["win_rate"] = win_rate
-    params["avg_rr"] = avg_rr
-    params["total_rr"] = total_rr
-    params["last_updated"] = datetime.now(timezone.utc).isoformat()
-
-    if total_closed >= 10:
-        cur_min = int(params.get("min_score", 65))
-        if win_rate < 45.0 or avg_rr < 0.2:
-            params["min_score"] = min(85, cur_min + 5)
-            params["require_flush_or_base"] = True
-        elif win_rate >= 60.0 and avg_rr >= 0.8:
-            params["min_score"] = max(60, cur_min - 5)
-
-    return params
+    risk_amount = balance * (risk_percent / 100.0)
+    pip_value_per_lot = 100.0 * pip_size
+    raw_lot = risk_amount / (sl_pips * pip_value_per_lot)
+    return max(0.01, round(raw_lot, 2))
 
 
-def to_oanda_instrument(symbol):
-    return symbol.replace("/", "_").upper()
+# ---------------------------------------------------------------------------
+# Trimitere alerte Telegram (Markdown)
+# ---------------------------------------------------------------------------
+def send_telegram(message: str) -> bool:
+    """Trimite un mesaj formatat Markdown pe Telegram folosind TG_TOKEN și TG_CHAT_ID."""
+    token = os.environ.get("TG_TOKEN", "").strip()
+    chat_id = os.environ.get("TG_CHAT_ID", "").strip()
 
+    if not token or not chat_id:
+        logger.warning("TG_TOKEN sau TG_CHAT_ID lipsesc; mesajul Telegram nu a fost trimis.")
+        return False
 
-def format_price(symbol, price):
-    if "XAU" in symbol:
-        return f"{price:.2f}"
-    if "JPY" in symbol:
-        return f"{price:.3f}"
-    return f"{price:.5f}"
-
-
-def oanda_headers():
-    return {
-        "Authorization": f"Bearer {OANDA_TOKEN}",
-        "Content-Type": "application/json",
-    }
-
-
-def get_open_oanda_trades():
-    if not OANDA_TOKEN or not OANDA_ACCOUNT:
-        return []
-    url = f"{OANDA_PRACTICE_URL}/v3/accounts/{OANDA_ACCOUNT}/openTrades"
-    resp = requests.get(url, headers=oanda_headers(), timeout=15)
-    if resp.status_code != 200:
-        print(f"Eroare citire openTrades OANDA ({resp.status_code}): {resp.text}")
-        return []
-    return resp.json().get("trades", [])
-
-
-def place_oanda_demo_order(symbol, signal):
-    if not TRADING_ENABLED:
-        return "Observare doar (TRADING_ENABLED != true)"
-    if not OANDA_TOKEN or not OANDA_ACCOUNT:
-        return "Ordin demo NEPLASAT: lipsesc OANDA_TOKEN sau OANDA_ACCOUNT"
-
-    open_trades = get_open_oanda_trades()
-    instrument = to_oanda_instrument(symbol)
-
-    if len(open_trades) >= MAX_OPEN_TRADES:
-        return f"Ordin demo NEPLASAT: atins maximul de {MAX_OPEN_TRADES} poziții deschise"
-    if any(t.get("instrument") == instrument for t in open_trades):
-        return f"Ordin demo NEPLASAT: există deja o poziție deschisă pe {instrument}"
-
-    units = 1 if "XAU" in symbol else 1000
-    units = -abs(units) if signal["side"] == "SELL" else abs(units)
-
-    decimals = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
-        "order": {
-            "instrument": instrument,
-            "units": str(units),
-            "type": "MARKET",
-            "timeInForce": "FOK",
-            "stopLossOnFill": {"price": f"{signal['sl']:.{decimals}f}"},
-            "takeProfitOnFill": {"price": f"{signal['tp1']:.{decimals}f}"},
-        }
+        "chat_id": chat_id,
+        "text": message,
+        "parse_mode": "Markdown",
     }
 
-    url = f"{OANDA_PRACTICE_URL}/v3/accounts/{OANDA_ACCOUNT}/orders"
-    resp = requests.post(url, headers=oanda_headers(), json=payload, timeout=15)
-    if resp.status_code in (200, 201):
-        return f"Ordin demo plasat ({instrument}, {units} unități, TP1)"
-    return f"Ordin demo NEPLASAT ({resp.status_code}): {resp.text}"
+    try:
+        resp = requests.post(url, json=payload, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("ok"):
+            logger.info("Mesaj Telegram trimis cu succes.")
+            return True
+        logger.error("Telegram API a returnat ok=false: %s", data)
+        return False
+    except requests.RequestException as exc:
+        logger.error("Eroare de rețea la trimiterea mesajului Telegram: %s", exc)
+        return False
+    except Exception as exc:
+        logger.error("Eroare neașteptată la trimiterea pe Telegram: %s", exc)
+        return False
 
 
-def main():
-    entry_tf = normalize_entry_tf(RAW_ENTRY_TF)
-    history = load_journal()
-    learned_params = load_learned_params()
-    candles_15m_cache = {}
-    journal_dirty = False
+def format_alert_message(
+    strategy: str,
+    direction: str,
+    entry: str,
+    sl: str,
+    tp: str,
+    lot: str,
+    validity: str,
+    note: str = "",
+) -> str:
+    """Formatează mesajul Telegram conform câmpurilor cerute."""
+    lines = [
+        f"*Strategie:* {strategy}",
+        f"*Direcție:* {direction}",
+        f"*Entry:* {entry}",
+        f"*SL:* {sl}",
+        f"*TP:* {tp}",
+        f"*Lot:* {lot}",
+        f"*Validitate:* {validity}",
+    ]
+    if note:
+        lines.append(f"_Notă:_ {note}")
+    return "\n".join(lines)
 
-    print(
-        f"Pornire scanner EVC (1h -> 15m -> {entry_tf} Entry) | "
-        f"TRADING_ENABLED={TRADING_ENABLED} | min_score={learned_params['min_score']}"
-    )
 
-    for symbol in PAIRS:
-        try:
-            c_1h = fetch_candles(symbol, "1h", outputsize=70)
-            c_15m = fetch_candles(symbol, "15m", outputsize=70)
-            c_ent = fetch_candles(symbol, entry_tf, outputsize=70)
-            candles_15m_cache[symbol] = c_15m
+# ---------------------------------------------------------------------------
+# Strategia 1: OpenTime Short
+# ---------------------------------------------------------------------------
+def run_opentime_strategy(config: Dict[str, Any], journal: Dict[str, Any], run_dt: datetime) -> str:
+    """
+    Execută strategia OpenTime Short pe XAU/USD:
+    - La ora short_hour:short_minute -> semnal SHORT, SL = entry + 30 pips, TP = entry - 60 pips.
+    - La ora close_hour:close_minute -> alertă de închidere.
+    - Nu deschide două poziții în aceeași zi.
+    """
+    strat_cfg = config.get("strategies", {}).get("opentime", {})
+    if not strat_cfg.get("enabled", False):
+        logger.info("Strategia 'opentime' este oprită (enabled: false).")
+        return "disabled"
 
-            sig = evaluate_evc(c_1h, c_15m, c_ent, entry_tf, learned_params)
-            if not sig:
-                print(f"{symbol}: WAIT (fără aliniere completă EVC pe 1h/15m/{entry_tf})")
-                continue
+    short_hour = int(strat_cfg.get("short_hour", 18))
+    short_minute = int(strat_cfg.get("short_minute", 45))
+    close_hour = int(strat_cfg.get("close_hour", 20))
+    close_minute = int(strat_cfg.get("close_minute", 45))
 
-            order_status = place_oanda_demo_order(symbol, sig)
-            now_iso = datetime.now(timezone.utc).isoformat()
+    date_str = run_dt.strftime("%Y-%m-%d")
+    current_hm = (run_dt.hour, run_dt.minute)
+    short_hm = (short_hour, short_minute)
+    close_hm = (close_hour, close_minute)
 
-            record = {
-                "timestamp": now_iso,
-                "symbol": symbol,
-                "side": sig["side"],
-                "entry_tf": entry_tf,
-                "entry": sig["entry"],
-                "sl": sig["sl"],
-                "tp1": sig["tp1"],
-                "tp2": sig["tp2"],
-                "tp3": sig["tp3"],
-                "score": sig["score"],
-                "context_1h_bias": sig["ctx_1h"]["bias"],
-                "context_1h_event": sig["ctx_1h"]["event"],
-                "validation_15m_bias": sig["val_15m"]["bias"],
-                "entry_event": sig["ent_tf"]["event"],
-                "flush": sig["ent_tf"]["flush_bull"] if sig["side"] == "BUY" else sig["ent_tf"]["flush_bear"],
-                "base_stage1": sig["ent_tf"]["has_base"],
-                "order_status": order_status,
-                "outcome": "OPEN",
-                "rr": 0.0,
-                "note": "",
+    balance = float(config.get("account_balance", 10000.0))
+    risk_percent = float(config.get("risk_percent", 1.0))
+    pip_size = float(config.get("pip_size", 0.10))
+    sl_pips = float(config.get("sl_pips", 30))
+    tp_pips = float(config.get("tp_pips", 60))
+
+    # 1. Ora de deschidere SHORT
+    if current_hm == short_hm:
+        if has_position_today(journal, date_str, strategy_name="opentime"):
+            msg = f"Există deja o poziție OpenTime înregistrată pe data de {date_str}."
+            logger.info(msg)
+            return "skipped_duplicate_day"
+
+        entry_price = fetch_xauusd_price()
+        if entry_price is None:
+            logger.error("Nu s-a putut deschide semnalul OpenTime: prețul XAU/USD indisponibil.")
+            return "price_unavailable"
+
+        sl_price = round(entry_price + sl_pips * pip_size, 2)
+        tp_price = round(entry_price - tp_pips * pip_size, 2)
+        lot_size = calculate_lot_size(balance, risk_percent, sl_pips, pip_size)
+        validity = f"Până la {close_hour:02d}:{close_minute:02d} ({TIMEZONE})"
+
+        alert = format_alert_message(
+            strategy="OpenTime Short",
+            direction="SHORT",
+            entry=f"{entry_price:.2f}",
+            sl=f"{sl_price:.2f}",
+            tp=f"{tp_price:.2f}",
+            lot=f"{lot_size:.2f}",
+            validity=validity,
+            note=f"Risc {risk_percent:.1f}% din {balance:.0f} ({SYMBOL})",
+        )
+        sent = send_telegram(alert)
+
+        journal.setdefault("trades", []).append(
+            {
+                "date": date_str,
+                "timestamp": run_dt.isoformat(),
+                "symbol": SYMBOL,
+                "strategy": "opentime",
+                "event": "OPEN",
+                "direction": "SHORT",
+                "entry": entry_price,
+                "sl": sl_price,
+                "tp": tp_price,
+                "lot": lot_size,
+                "validity": validity,
+                "telegram_sent": sent,
             }
-            history.append(record)
-            journal_dirty = True
+        )
+        return "short_signal_sent" if sent else "short_signal_logged_no_tg"
 
-            updated_stats = update_learned_params(history, dict(learned_params))
-            msg = (
-                f"<b>{symbol}</b> — <b>{sig['side']}</b> (EVC Scor {sig['score']}/{learned_params['min_score']} | Entry {entry_tf})\n"
-                f"1H Context: <code>{sig['ctx_1h']['bias']}</code> ({sig['ctx_1h']['event']})\n"
-                f"15M Validation: <code>{sig['val_15m']['bias']}</code>\n"
-                f"Entry: <code>{format_price(symbol, sig['entry'])}</code>\n"
-                f"SL: <code>{format_price(symbol, sig['sl'])}</code>\n"
-                f"TP1: <code>{format_price(symbol, sig['tp1'])}</code> | "
-                f"TP2: <code>{format_price(symbol, sig['tp2'])}</code> | "
-                f"TP3: <code>{format_price(symbol, sig['tp3'])}</code>\n"
-                f"Jurnal EVC: WinRate <code>{updated_stats['win_rate']}%</code> | Total <code>{updated_stats['total_rr']:+.1f}R</code>\n"
-                f"Demo: <i>{order_status}</i>"
-            )
-            send_telegram(msg)
-            print(f"{symbol}: {sig['side']} emis (scor {sig['score']}) -> {order_status}")
+    # 2. Ora de închidere poziție
+    if current_hm == close_hm:
+        current_price = fetch_xauusd_price()
+        entry_display = f"{current_price:.2f}" if current_price is not None else "N/A"
+        alert = format_alert_message(
+            strategy="OpenTime Short",
+            direction="CLOSE SHORT",
+            entry=entry_display,
+            sl="-",
+            tp="-",
+            lot="-",
+            validity=f"Închidere programată la {close_hour:02d}:{close_minute:02d} ({TIMEZONE})",
+            note="Verifică și închide poziția manual dacă este încă activă.",
+        )
+        sent = send_telegram(alert)
 
-        except Exception as exc:
-            print(f"Eroare pe {symbol}: {exc}")
+        journal.setdefault("trades", []).append(
+            {
+                "date": date_str,
+                "timestamp": run_dt.isoformat(),
+                "symbol": SYMBOL,
+                "strategy": "opentime",
+                "event": "CLOSE",
+                "direction": "CLOSE SHORT",
+                "close_price": current_price,
+                "telegram_sent": sent,
+            }
+        )
+        return "close_alert_sent" if sent else "close_alert_logged_no_tg"
 
-    if evaluate_open_journal_trades(history, candles_15m_cache):
-        journal_dirty = True
-
-    learned_params = update_learned_params(history, learned_params)
-    save_learned_params(learned_params)
-    if journal_dirty or not JOURNAL_PATH.exists():
-        save_journal(history)
-
-    print(
-        f"Statistici jurnal: {learned_params['closed_trades_evaluated']} închise | "
-        f"WinRate={learned_params['win_rate']}% | Total={learned_params.get('total_rr', 0.0):+.1f}R | "
-        f"min_score={learned_params['min_score']}"
+    logger.info(
+        "OpenTime activă, dar ora curentă (%02d:%02d) nu coincide cu intrarea (%02d:%02d) sau închiderea (%02d:%02d).",
+        run_dt.hour,
+        run_dt.minute,
+        short_hour,
+        short_minute,
+        close_hour,
+        close_minute,
     )
+    return "waiting_schedule"
+
+
+# ---------------------------------------------------------------------------
+# Strategia 2: Sweep (schelet)
+# ---------------------------------------------------------------------------
+def run_sweep_strategy(config: Dict[str, Any], journal: Dict[str, Any], run_dt: datetime) -> str:
+    """Schelet pentru strategia Sweep pe XAU/USD."""
+    strat_cfg = config.get("strategies", {}).get("sweep", {})
+    if not strat_cfg.get("enabled", False):
+        logger.info("Sweep strategy: disabled")
+        return "disabled"
+
+    # TODO: Implementează logica Sweep când activezi strategia în config.json
+    logger.info("Sweep strategy: enabled (schelet neimplementat încă).")
+    return "not_implemented"
+
+
+# ---------------------------------------------------------------------------
+# Punct de intrare principal
+# ---------------------------------------------------------------------------
+def main() -> None:
+    run_dt = now_local()
+    config = load_config(CONFIG_FILE)
+    journal = load_journal(JOURNAL_FILE)
+
+    active_strategy = str(config.get("active_strategy", "opentime")).strip().lower()
+    strategies_cfg = config.get("strategies", {})
+
+    logger.info(
+        "Pornire rulare | Symbol: %s | Active strategy: %s | Ora (%s): %s",
+        SYMBOL,
+        active_strategy,
+        TIMEZONE,
+        run_dt.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+    execution_status = "idle"
+    execution_details = ""
+
+    try:
+        strat_entry = strategies_cfg.get(active_strategy)
+        if not isinstance(strat_entry, dict) or not strat_entry.get("enabled", False):
+            msg = f"Strategia '{active_strategy}' nu este activată (enabled: false)."
+            logger.info(msg)
+            execution_status = "disabled"
+            execution_details = msg
+        elif active_strategy == "opentime":
+            execution_status = run_opentime_strategy(config, journal, run_dt)
+            execution_details = f"OpenTime executed with status={execution_status}"
+        elif active_strategy == "sweep":
+            execution_status = run_sweep_strategy(config, journal, run_dt)
+            execution_details = f"Sweep executed with status={execution_status}"
+        else:
+            msg = f"Strategie necunoscută în config.json: '{active_strategy}'"
+            logger.warning(msg)
+            execution_status = "unknown_strategy"
+            execution_details = msg
+    except Exception as exc:
+        logger.exception("Eroare critică în timpul execuției strategiei '%s': %s", active_strategy, exc)
+        execution_status = "error"
+        execution_details = str(exc)
+    finally:
+        append_run_log(
+            journal=journal,
+            strategy_name=active_strategy,
+            run_dt=run_dt,
+            status=execution_status,
+            details=execution_details,
+        )
+        save_journal(journal, JOURNAL_FILE)
 
 
 if __name__ == "__main__":
