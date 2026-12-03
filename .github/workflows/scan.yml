@@ -11,29 +11,36 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
+    env:
+      SCAN_PAIRS: "XAU/USD"
+      TRADING_ENABLED: "false"
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install requests
-      - run: python main.py
-        timeout-minutes: 10
-        env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT: ${{ secrets.TG_CHAT }}
-          TD_KEY: ${{ secrets.TD_KEY }}
-          TRADING_ENABLED: ${{ vars.TRADING_ENABLED }}
-          ENTRY_TF: ${{ vars.ENTRY_TF }}
-          SCAN_PAIRS: ${{ vars.SCAN_PAIRS }}
-      - name: Commit updated journal and learned params
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install requests
+
+      - name: Run python main.py
+        run: python main.py
+
+      - name: Commit updated state files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add trade_journal.json learned_params.json
+          git add trade_journal.json learned_params.json daily_stats.json || true
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update trade_journal and learned_params"
+            git commit -m "chore: update trade_journal, learned_params and daily_stats"
+            git pull --rebase --autostash origin main || true
             git push
-          else
-            echo "Nicio modificare în jurnal sau parametri"
           fi
