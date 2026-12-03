@@ -8,8 +8,8 @@
   "strategies": {
     "opentime": {
       "enabled": true,
-      "short_hour": 1,
-      "short_minute": 4,
+      "short_hour": 18,
+      "short_minute": 45,
       "close_hour": 20,
       "close_minute": 45
     },
