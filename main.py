@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -15,6 +15,7 @@ TIMEZONE = os.environ.get("TIMEZONE", "Europe/Bucharest")
 SYMBOL = "XAU/USD"
 CONFIG_FILE = Path("config.json")
 JOURNAL_FILE = Path("trade_journal.json")
+MATCH_WINDOW_MINUTES = int(os.environ.get("MATCH_WINDOW_MINUTES", "15"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,6 +53,7 @@ def load_config(path: Path = CONFIG_FILE) -> Dict[str, Any]:
                 "short_minute": 45,
                 "close_hour": 20,
                 "close_minute": 45,
+                "window_minutes": MATCH_WINDOW_MINUTES,
             },
             "sweep": {
                 "enabled": False,
@@ -137,28 +139,38 @@ def append_run_log(
     journal.setdefault("run_logs", []).append(entry)
 
 
-def has_position_today(journal: Dict[str, Any], date_str: str, strategy_name: str = "opentime") -> bool:
-    """Verifică dacă există deja o poziție deschisă/înregistrată în ziua respectivă."""
+def has_event_today(
+    journal: Dict[str, Any],
+    date_str: str,
+    event_type: str,
+    strategy_name: str = "opentime",
+) -> bool:
+    """Verifică dacă există deja un eveniment (ex. OPEN sau CLOSE) în ziua respectivă."""
     trades: List[Dict[str, Any]] = journal.get("trades", [])
     for trade in trades:
         if not isinstance(trade, dict):
             continue
         same_date = trade.get("date") == date_str or str(trade.get("timestamp", "")).startswith(date_str)
         same_strategy = trade.get("strategy", "opentime") == strategy_name
-        is_open_or_entry = trade.get("event") in {"OPEN", "SIGNAL", None}
-        if same_date and same_strategy and is_open_or_entry:
+        ev = trade.get("event")
+        matches_event = (ev == event_type) or (event_type == "OPEN" and ev in {None, "SIGNAL"})
+        if same_date and same_strategy and matches_event:
             return True
     return False
+
+
+def is_within_window(run_dt: datetime, target_hour: int, target_minute: int, window_minutes: int) -> bool:
+    """Returnează True dacă ora curentă este în intervalul [target, target + window_minutes]."""
+    start_dt = run_dt.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+    end_dt = start_dt + timedelta(minutes=max(0, window_minutes))
+    return start_dt <= run_dt <= end_dt
 
 
 # ---------------------------------------------------------------------------
 # Preț curent XAU/USD & calcul lot
 # ---------------------------------------------------------------------------
 def fetch_xauusd_price() -> Optional[float]:
-    """
-    Obține prețul curent pentru XAU/USD de pe Twelve Data (cu fallback dacă lipsește cheia
-    sau apare o eroare de rețea).
-    """
+    """Obține prețul curent pentru XAU/USD de pe Twelve Data sau din XAUUSD_PRICE."""
     api_key = os.environ.get("TWELVE_DATA_API_KEY", "").strip()
     override_price = os.environ.get("XAUUSD_PRICE", "").strip()
 
@@ -196,12 +208,7 @@ def fetch_xauusd_price() -> Optional[float]:
 
 
 def calculate_lot_size(balance: float, risk_percent: float, sl_pips: float, pip_size: float) -> float:
-    """
-    Calculează lotul recomandat pentru un risc procentual din balanță.
-    Pe XAU/USD standard (1 lot = 100 oz):
-    - dacă pip_size = 0.10 (10 cenți/pip), 1 pip pe 1.00 lot ≈ $10.00.
-    - valoarea unui pip pe 1.00 lot = 100 * pip_size.
-    """
+    """Calculează lotul recomandat pentru un risc procentual din balanță pe XAU/USD."""
     if balance <= 0 or risk_percent <= 0 or sl_pips <= 0 or pip_size <= 0:
         return 0.01
 
@@ -277,10 +284,10 @@ def format_alert_message(
 # ---------------------------------------------------------------------------
 def run_opentime_strategy(config: Dict[str, Any], journal: Dict[str, Any], run_dt: datetime) -> str:
     """
-    Execută strategia OpenTime Short pe XAU/USD:
-    - La ora short_hour:short_minute -> semnal SHORT, SL = entry + 30 pips, TP = entry - 60 pips.
-    - La ora close_hour:close_minute -> alertă de închidere.
-    - Nu deschide două poziții în aceeași zi.
+    Execută automat strategia OpenTime Short pe XAU/USD pe bază de fereastră orară:
+    - În fereastra de intrare (implicit [short_time, short_time + window_minutes]) -> semnal SHORT.
+    - În fereastra de închidere (implicit [close_time, close_time + window_minutes]) -> alertă CLOSE.
+    - Nu deschide două poziții în aceeași zi și nu trimite două alerte CLOSE în aceeași zi.
     """
     strat_cfg = config.get("strategies", {}).get("opentime", {})
     if not strat_cfg.get("enabled", False):
@@ -291,22 +298,19 @@ def run_opentime_strategy(config: Dict[str, Any], journal: Dict[str, Any], run_d
     short_minute = int(strat_cfg.get("short_minute", 45))
     close_hour = int(strat_cfg.get("close_hour", 20))
     close_minute = int(strat_cfg.get("close_minute", 45))
+    window_minutes = int(strat_cfg.get("window_minutes", MATCH_WINDOW_MINUTES))
 
     date_str = run_dt.strftime("%Y-%m-%d")
-    current_hm = (run_dt.hour, run_dt.minute)
-    short_hm = (short_hour, short_minute)
-    close_hm = (close_hour, close_minute)
-
     balance = float(config.get("account_balance", 10000.0))
     risk_percent = float(config.get("risk_percent", 1.0))
     pip_size = float(config.get("pip_size", 0.10))
     sl_pips = float(config.get("sl_pips", 30))
     tp_pips = float(config.get("tp_pips", 60))
 
-    # 1. Ora de deschidere SHORT
-    if current_hm == short_hm:
-        if has_position_today(journal, date_str, strategy_name="opentime"):
-            msg = f"Există deja o poziție OpenTime înregistrată pe data de {date_str}."
+    # 1. Fereastra de deschidere SHORT
+    if is_within_window(run_dt, short_hour, short_minute, window_minutes):
+        if has_event_today(journal, date_str, event_type="OPEN", strategy_name="opentime"):
+            msg = f"Există deja o poziție OpenTime deschisă pe data de {date_str}."
             logger.info(msg)
             return "skipped_duplicate_day"
 
@@ -350,8 +354,13 @@ def run_opentime_strategy(config: Dict[str, Any], journal: Dict[str, Any], run_d
         )
         return "short_signal_sent" if sent else "short_signal_logged_no_tg"
 
-    # 2. Ora de închidere poziție
-    if current_hm == close_hm:
+    # 2. Fereastra de închidere poziție
+    if is_within_window(run_dt, close_hour, close_minute, window_minutes):
+        if has_event_today(journal, date_str, event_type="CLOSE", strategy_name="opentime"):
+            msg = f"Alerta de închidere OpenTime a fost deja trimisă pe data de {date_str}."
+            logger.info(msg)
+            return "close_already_sent_today"
+
         current_price = fetch_xauusd_price()
         entry_display = f"{current_price:.2f}" if current_price is not None else "N/A"
         alert = format_alert_message(
@@ -381,13 +390,15 @@ def run_opentime_strategy(config: Dict[str, Any], journal: Dict[str, Any], run_d
         return "close_alert_sent" if sent else "close_alert_logged_no_tg"
 
     logger.info(
-        "OpenTime activă, dar ora curentă (%02d:%02d) nu coincide cu intrarea (%02d:%02d) sau închiderea (%02d:%02d).",
+        "OpenTime activă | Ora curentă (%02d:%02d) în afara ferestrelor [%02d:%02d..+%d min] și [%02d:%02d..+%d min].",
         run_dt.hour,
         run_dt.minute,
         short_hour,
         short_minute,
+        window_minutes,
         close_hour,
         close_minute,
+        window_minutes,
     )
     return "waiting_schedule"
 
@@ -402,7 +413,6 @@ def run_sweep_strategy(config: Dict[str, Any], journal: Dict[str, Any], run_dt: 
         logger.info("Sweep strategy: disabled")
         return "disabled"
 
-    # TODO: Implementează logica Sweep când activezi strategia în config.json
     logger.info("Sweep strategy: enabled (schelet neimplementat încă).")
     return "not_implemented"
 
