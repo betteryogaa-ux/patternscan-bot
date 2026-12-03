@@ -2,7 +2,7 @@ name: PatternScan Bot
 
 on:
   schedule:
-    - cron: '*/30 7-21 * * 1-5'
+    - cron: '*/15 15-19 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -14,6 +14,9 @@ jobs:
     env:
       SCAN_PAIRS: "XAU/USD"
       TRADING_ENABLED: "false"
+      TIMEZONE: "Europe/Bucharest"
+      MATCH_WINDOW_MINUTES: "15"
+      TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
       TG_TOKEN: ${{ secrets.TG_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
     steps:
@@ -25,6 +28,8 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           pip install requests
+      - run: |
+          git pull --rebase --autostash origin main || true
       - run: python main.py
       - run: |
           git config user.name "github-actions[bot]"
