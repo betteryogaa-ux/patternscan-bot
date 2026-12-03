@@ -1,0 +1,20 @@
+{
+  "active_strategy": "opentime",
+  "account_balance": 10000.0,
+  "risk_percent": 1.0,
+  "pip_size": 0.10,
+  "sl_pips": 30,
+  "tp_pips": 60,
+  "strategies": {
+    "opentime": {
+      "enabled": true,
+      "short_hour": 18,
+      "short_minute": 45,
+      "close_hour": 20,
+      "close_minute": 45
+    },
+    "sweep": {
+      "enabled": false
+    }
+  }
+}
